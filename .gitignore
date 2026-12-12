@@ -1,0 +1,16 @@
+# Environments and build output
+.venv/
+__pycache__/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# A run's own data never belongs here: boards, logs and records live in the
+# run's folder, outside the repository.
+data/
+*.db
+*.db-shm
+*.db-wal
