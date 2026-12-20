@@ -16,8 +16,8 @@ It moves here one small step at a time, and the kernel ends up knowing nothing a
 
 ## Status
 
-The repository was created on 2026-12-11 and holds no software-building code yet.
-What is here is the frame the moved code has to fit: one module that talks to the kernel, a test that fails if anything else does, and CI that runs both against a released kernel.
+The repository was created on 2026-12-11.
+It holds the frame the moved code has to fit (one module that talks to the kernel, a test that fails if anything else does, and CI that runs both against a released kernel) and the first code to arrive from the kernel, the reader of Claude Code's session logs.
 
 | Here now | File |
 | --- | --- |
@@ -25,18 +25,31 @@ What is here is the frame the moved code has to fit: one module that talks to th
 | The guard that keeps it the only door | `tests/unit/test_kernel_surface.py` |
 | The door's own tests, with a scripted stand-in | `tests/unit/test_kernel.py` |
 | The door against a real kernel server, model off | `tests/integration/test_door_against_a_real_kernel.py` |
+| The reader of a Claude Code session log, and the parsers it uses | `marcus_software/transcript_reader.py`, `marcus_software/worker_intent.py` |
 
 What arrives, in the order the kernel's plan gives it:
 
 | Arrives | From the kernel's | Kernel issue |
 | --- | --- | --- |
-| The reader of an agent's model-usage log | `src/cost_tracking/` | [#958](https://github.com/painted-porch/marcus/issues/958) |
 | A verifier agent that claims "verify" tasks and checks the work | new here | [#964](https://github.com/painted-porch/marcus/issues/964) |
 | The checks a verifier runs, and landing passing work | `src/ai/validation/`, the git code in `src/marcus_mcp/tools/task.py` | [#928](https://github.com/painted-porch/marcus/issues/928), [#929](https://github.com/painted-porch/marcus/issues/929), [#930](https://github.com/painted-porch/marcus/issues/930) |
 | The decomposer, which turns a description into tasks | `src/marcus_mcp/tools/nlp.py` and what it calls | [#932](https://github.com/painted-porch/marcus/issues/932) |
 | One install that provides all of it | this repository | [#935](https://github.com/painted-porch/marcus/issues/935) |
 
 The whole plan is `docs/program/MODULARIZATION-PLAN.md` in the kernel repository.
+
+### The reader of Claude Code's session logs
+
+Each worker in a software-building run is a session of the Claude Code command-line tool, which writes a log of every model call it makes.
+`marcus_software/transcript_reader.py` reads such a log and returns each call as a record in the shape the kernel's `report_cost` tool takes (kernel contract 2.5.0), with the agent and the card it belongs to beside it.
+It came from the kernel's `src/cost_tracking/worker_ingester.py` (kernel issue [#958](https://github.com/painted-porch/marcus/issues/958)), where it wrote each call into the kernel's cost ledger itself; here it imports nothing from Marcus and writes nothing.
+
+**Nothing calls it.**
+Since kernel issue [#1120](https://github.com/painted-porch/marcus/issues/1120) the launcher reports each session's totals when the session ends, from the result Claude Code prints, so nothing needs these logs to be read.
+The reader is kept for sessions a launcher cannot report, such as one killed before it exits; a tool that sends its records to Marcus is added only when a real run shows such a gap.
+Claude Code's documentation says this log format is internal and can change in any release.
+
+Worked example, from the logs of a real run on 2026-12-19 (three workers, six sessions): the reader returns 39 calls and 2,119,048 tokens, the same 39 calls, token for token and card for card, that the kernel's reader wrote to a ledger from the same logs.
 
 ## The one rule: one door
 
