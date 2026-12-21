@@ -59,10 +59,32 @@ BASELINE_PREFIX = "baseline_commit."
 COMMAND_TIMEOUT = 900.0
 #: Characters of a command's output kept in the evidence.
 OUTPUT_TAIL = 2000
+#: The verify card's input that names the implement card it checks, written
+#: at setup; the kernel's baseline key names it too, from contract 2.8.0.
+IMPLEMENT_KEY = "implement_card"
+#: The defect kind a failed check reports with the redo.
+DEFECT_TYPE = "implementation_gap"
+#: The kernel's refusal of a redo past its bound (three redos per card).
+REDO_LIMIT = "max_redo_count_exceeded"
 
 
 class PlanError(ValueError):
-    """The verify card does not say enough to check anything; the message says why."""
+    """
+    The verify card does not say enough to check anything; the message says why.
+
+    Parameters
+    ----------
+    message : str
+        Why.
+    fault : str
+        ``builder`` when the builder's evidence is missing or malformed, so
+        sending the work back can fix it; ``setup`` when the card itself was
+        set up without what it needs, which no redo can fix.
+    """
+
+    def __init__(self, message: str, fault: str = "setup") -> None:
+        super().__init__(message)
+        self.fault = fault
 
 
 @dataclass(frozen=True)
@@ -191,7 +213,8 @@ def plan_for(task: Dict[str, Any]) -> Plan:
     if not isinstance(commit, str) or not commit.strip():
         raise PlanError(
             "the card's inputs name no commit or branch to check; the builder's "
-            "evidence carries them through the handoff"
+            "evidence carries them through the handoff",
+            fault="builder",
         )
     baselines = {
         key: value
@@ -208,7 +231,10 @@ def plan_for(task: Dict[str, Any]) -> Plan:
         if ref is not None and (ref.startswith("-") or any(ch.isspace() for ch in ref)):
             # The builder writes the commit; git would read a leading '-' as
             # an option rather than a revision.
-            raise PlanError(f"the {name} {ref!r} would be read by git as an option")
+            raise PlanError(
+                f"the {name} {ref!r} would be read by git as an option",
+                fault="builder" if name == "commit" else "setup",
+            )
     return Plan(
         str(task.get("id", "")),
         commit.strip(),
@@ -441,8 +467,44 @@ def check_work(
     return Verdict(not failed, commit, plan.baseline, tuple(checks), failed)
 
 
+def implement_card_of(task: Dict[str, Any]) -> Optional[str]:
+    """
+    Return the id of the implement card a verify card checks, when it says.
+
+    Parameters
+    ----------
+    task : Dict[str, Any]
+        The verify card as a pull offers it.
+
+    Returns
+    -------
+    Optional[str]
+        ``implement_card`` from its inputs, written at setup; else the card
+        named by its one kernel baseline key; else None. A verifier card's
+        context names no other card, so nothing else can say.
+    """
+    inputs = task.get("inputs") or {}
+    named = inputs.get(IMPLEMENT_KEY)
+    if isinstance(named, str) and named.strip():
+        return named.strip()
+    from_baselines = [
+        key[len(BASELINE_PREFIX) :] for key in inputs if key.startswith(BASELINE_PREFIX)
+    ]
+    return from_baselines[0] if len(from_baselines) == 1 else None
+
+
 class Agent(Protocol):
     """The parts of the toolkit's ``BoardAgent`` the verifier uses."""
+
+    agent_id: str
+    task: Optional[Dict[str, Any]]
+    lease_epoch: Optional[int]
+
+    def board(self, tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Call one tool and return its reply."""
+
+    def decide(self, what: str, why: str) -> Dict[str, Any]:
+        """Record a decision against the held card."""
 
     def pull(
         self, absorb: bool = False, max_asks: Optional[int] = None
@@ -461,7 +523,8 @@ class Outcome:
     Parameters
     ----------
     status : str
-        ``passed``, ``failed``, ``cannot_verify``, ``not_a_verify_card``,
+        ``passed``; ``rejected`` (sent back for redo); ``declined`` (could
+        not be verified); ``cannot_send_back``; ``not_a_verify_card``;
         ``retry``, ``drained``, ``error`` or ``holding``.
     card_id : Optional[str]
         The card it concerned, if any.
@@ -546,19 +609,14 @@ class Verifier:
         try:
             plan = plan_for(task)
         except PlanError as error:
-            self.agent.report("in_progress", f"Cannot verify: {error}", progress=0)
-            return Outcome("cannot_verify", card_id, str(error))
+            if error.fault == "builder":
+                return self._send_back(task, card_id, [str(error)], str(error))
+            return self._decline(
+                card_id, f"The card cannot be verified as it was set up: {error}"
+            )
         verdict = self.check(self.repo, plan)
         if not verdict.passed:
-            self.agent.report(
-                "in_progress",
-                "Checks failed: "
-                + "; ".join(verdict.reasons)
-                + ". Sending the work back is not built yet"
-                " (painted-porch/marcus#965).",
-                progress=50,
-            )
-            return Outcome("failed", card_id, verdict)
+            return self._send_back(task, card_id, list(verdict.reasons), verdict)
         reply = self.agent.report(
             "completed",
             f"Passed {len(verdict.checks)} checks at {verdict.commit}.",
@@ -567,6 +625,108 @@ class Verifier:
         if reply.get("success") is False:
             return Outcome("error", card_id, reply)
         return Outcome("passed", card_id, verdict)
+
+    def _send_back(
+        self,
+        task: Dict[str, Any],
+        card_id: Optional[str],
+        reasons: List[str],
+        detail: Any,
+    ) -> Outcome:
+        """
+        Send failed work back while this agent still holds its verify card.
+
+        The order is load-bearing (painted-porch/marcus#965): a close releases
+        the holder and the kernel refuses a redo from an agent holding
+        nothing, so the reasons are logged and the redo requested before
+        anything else. From contract 2.9.0 the kernel resets this verify card
+        with the redo and releases the claim on it, so the card is offered
+        again only once the work is redone. At the redo bound the card is
+        declined instead: it could not be verified.
+
+        Parameters
+        ----------
+        task : Dict[str, Any]
+            The verify card.
+        card_id : Optional[str]
+            Its id.
+        reasons : List[str]
+            Why the work failed.
+        detail : Any
+            The verdict or reason kept on the outcome.
+
+        Returns
+        -------
+        Outcome
+            ``rejected``, ``declined``, ``cannot_send_back`` or ``error``.
+        """
+        implement = implement_card_of(task)
+        why = "; ".join(reasons)
+        if implement is None:
+            self.agent.report(
+                "in_progress",
+                f"Verification failed ({why}) but the card names no implement "
+                f"card to send back: no {IMPLEMENT_KEY} input and no single "
+                "kernel baseline key.",
+                progress=50,
+            )
+            return Outcome("cannot_send_back", card_id, detail)
+        self.agent.decide(
+            f"Sent {implement} back for redo", f"verification failed: {why}"
+        )
+        reply = self.agent.board(
+            "request_task_redo",
+            {
+                "agent_id": self.agent.agent_id,
+                "task_id": implement,
+                "reason": f"Verification failed: {why}",
+                "defect_type": DEFECT_TYPE,
+            },
+        )
+        if reply.get("success") is True:
+            if card_id in (reply.get("verifiers_reset") or []):
+                self._forget_hold()
+            # Before contract 2.9.0 the kernel leaves this card held; its
+            # claim lapses back to the board.
+            return Outcome("rejected", card_id, detail)
+        if reply.get("error") == REDO_LIMIT:
+            return self._decline(
+                card_id,
+                f"{implement} was sent back the most times allowed and still "
+                f"fails verification: {why}",
+            )
+        return Outcome("error", card_id, reply)
+
+    def _decline(self, card_id: Optional[str], reason: str) -> Outcome:
+        """
+        Decline the held verify card: it could not be verified, terminally.
+
+        Parameters
+        ----------
+        card_id : Optional[str]
+            The verify card.
+        reason : str
+            Why.
+
+        Returns
+        -------
+        Outcome
+            ``declined``, or ``error`` with the kernel's refusal.
+        """
+        self.agent.decide(f"Declined {card_id}", reason)
+        reply = self.agent.board(
+            "request_task_decline",
+            {"agent_id": self.agent.agent_id, "task_id": card_id, "reason": reason},
+        )
+        if reply.get("success") is False:
+            return Outcome("error", card_id, reply)
+        self._forget_hold()
+        return Outcome("declined", card_id, reason)
+
+    def _forget_hold(self) -> None:
+        """Drop the agent's own record of the card the kernel has released."""
+        self.agent.task = None
+        self.agent.lease_epoch = None
 
     def run(
         self, max_asks: Optional[int] = None, limit: Optional[int] = None

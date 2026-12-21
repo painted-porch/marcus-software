@@ -223,21 +223,61 @@ class TestCheckWork:
         ) == ("passed", ["pytest"], HEAD, BASE)
 
 
-class FakeAgent:
-    """The parts of the toolkit's BoardAgent the verifier uses."""
+REDO_RESETS_Y = {"success": True, "task_id": "x", "verifiers_reset": ["y"]}
 
-    def __init__(self, pulls: List[Dict[str, Any]]) -> None:
+
+class FakeAgent:
+    """The parts of the toolkit's BoardAgent the verifier uses.
+
+    Parameters
+    ----------
+    pulls : List[Dict[str, Any]]
+        One entry per ``pull``.
+    replies : Optional[Dict[str, Dict[str, Any]]]
+        The reply each tool called through ``board`` gives.
+    """
+
+    def __init__(
+        self,
+        pulls: List[Dict[str, Any]],
+        replies: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> None:
         self.pulls = list(pulls)
+        self.replies = replies or {
+            "request_task_redo": REDO_RESETS_Y,
+            "request_task_decline": {"success": True, "status": "declined"},
+        }
         self.reports: List[Dict[str, Any]] = []
+        self.calls: List[Tuple[str, Dict[str, Any]]] = []
+        self.agent_id = "verifier"
+        self.task: Optional[Dict[str, Any]] = None
+        self.lease_epoch: Optional[int] = None
 
     def pull(
         self, absorb: bool = False, max_asks: Optional[int] = None
     ) -> Dict[str, Any]:
-        return self.pulls.pop(0)
+        pulled = self.pulls.pop(0)
+        if pulled.get("status") == "assigned":
+            self.task = {"id": pulled["task"]["id"]}
+            self.lease_epoch = 1
+        return pulled
 
     def report(self, status: str, message: str, **kwargs: Any) -> Dict[str, Any]:
         self.reports.append({"status": status, "message": message, **kwargs})
+        self.calls.append(("report", {"status": status}))
+        if status != "in_progress":
+            self.task = None
         return {"success": True}
+
+    def decide(self, what: str, why: str, **kwargs: Any) -> Dict[str, Any]:
+        self.calls.append(
+            ("log_decision", {"what": what, "why": why, "held": self.task})
+        )
+        return {"success": True}
+
+    def board(self, tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        self.calls.append((tool, dict(args)))
+        return dict(self.replies.get(tool, {"success": True}))
 
 
 def _passing(repo: Path, plan: Plan) -> Verdict:
@@ -258,7 +298,9 @@ def _failing(repo: Path, plan: Plan) -> Verdict:
 
 ASSIGNED = {
     "status": "assigned",
-    "task": _verify_task(verification_commands=["pytest"], commit=HEAD),
+    "task": _verify_task(
+        verification_commands=["pytest"], commit=HEAD, **{"baseline_commit.x": BASE}
+    ),
 }
 
 
@@ -276,28 +318,6 @@ class TestVerifier:
             agent.reports[0]["status"],
             agent.reports[0]["evidence"]["verdict"],
         ) == ("passed", "completed", "passed")
-
-    def test_failing_work_is_not_closed(self, tmp_path: Path) -> None:
-        """Step 3.4 builds the rejection; until then the card is not closed passed."""
-        agent = FakeAgent([ASSIGNED])
-
-        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
-
-        assert (outcome.status, [r["status"] for r in agent.reports]) == (
-            "failed",
-            ["in_progress"],
-        )
-
-    def test_a_card_that_cannot_be_planned_is_not_closed(self, tmp_path: Path) -> None:
-        """No commands on the card: nothing is run and nothing is passed."""
-        agent = FakeAgent([{"status": "assigned", "task": _verify_task(commit=HEAD)}])
-
-        outcome = Verifier(agent, tmp_path, check=_passing).verify_one()
-
-        assert (outcome.status, [r["status"] for r in agent.reports]) == (
-            "cannot_verify",
-            ["in_progress"],
-        )
 
     def test_a_card_of_another_type_is_left_alone(self, tmp_path: Path) -> None:
         """The verifier never closes, passes or touches work it does not check."""
@@ -369,3 +389,184 @@ def test_a_checkout_that_fails_is_a_failed_verdict(tmp_path: Path) -> None:
         [],
         True,
     )
+
+
+def _tools(agent: FakeAgent) -> List[str]:
+    return [tool for tool, _ in agent.calls]
+
+
+class TestRejection:
+    """Failed work goes back while the verifier still holds its card (marcus#965)."""
+
+    def test_failed_work_is_sent_back_with_its_reasons(self, tmp_path: Path) -> None:
+        """Reasons logged, then X redone, all while Y is still held; Y never closes."""
+        agent = FakeAgent([ASSIGNED])
+
+        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        assert (outcome.status, _tools(agent)) == (
+            "rejected",
+            ["log_decision", "request_task_redo"],
+        )
+
+    def test_the_reasons_are_logged_while_the_card_is_held(
+        self, tmp_path: Path
+    ) -> None:
+        """A decision is recorded against the card the agent holds: Y."""
+        agent = FakeAgent([ASSIGNED])
+
+        Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        logged = agent.calls[0][1]
+        assert (logged["held"], "pytest exited 1" in logged["why"]) == (
+            {"id": "y"},
+            True,
+        )
+
+    def test_the_redo_names_the_implement_card_and_the_defect(
+        self, tmp_path: Path
+    ) -> None:
+        """X comes from the baseline key; the defect is the implementation's."""
+        agent = FakeAgent([ASSIGNED])
+
+        Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        redo = agent.calls[1][1]
+        assert (
+            redo["task_id"],
+            redo["agent_id"],
+            redo["defect_type"],
+            "pytest exited 1" in redo["reason"],
+        ) == ("x", "verifier", "implementation_gap", True)
+
+    def test_the_implement_card_input_names_the_card_to_send_back(
+        self, tmp_path: Path
+    ) -> None:
+        """A card set up with ``implement_card`` needs no baseline to name X."""
+        task = _verify_task(
+            verification_commands=["pytest"], commit=HEAD, implement_card="build-7"
+        )
+        agent = FakeAgent([{"status": "assigned", "task": task}])
+
+        Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        assert agent.calls[1][1]["task_id"] == "build-7"
+
+    def test_a_reset_card_is_no_longer_held(self, tmp_path: Path) -> None:
+        """The kernel released Y with the redo, so the agent forgets it."""
+        agent = FakeAgent([ASSIGNED])
+
+        Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        assert (agent.task, agent.lease_epoch) == (None, None)
+
+    def test_an_older_kernel_keeps_the_card_held(self, tmp_path: Path) -> None:
+        """Before contract 2.9.0 the redo does not reset Y; the claim lapses."""
+        agent = FakeAgent(
+            [ASSIGNED],
+            replies={"request_task_redo": {"success": True, "task_id": "x"}},
+        )
+
+        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        assert (outcome.status, agent.task) == ("rejected", {"id": "y"})
+
+    def test_at_the_redo_limit_the_card_is_declined(self, tmp_path: Path) -> None:
+        """The fourth rejection cannot send X back; Y could not be verified."""
+        agent = FakeAgent(
+            [ASSIGNED],
+            replies={
+                "request_task_redo": {
+                    "success": False,
+                    "error": "max_redo_count_exceeded",
+                },
+                "request_task_decline": {"success": True, "status": "declined"},
+            },
+        )
+
+        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        decline = agent.calls[-1]
+        assert (outcome.status, decline[0], decline[1]["task_id"], agent.task) == (
+            "declined",
+            "request_task_decline",
+            "y",
+            None,
+        )
+
+    def test_a_redo_the_board_refused_keeps_the_card(self, tmp_path: Path) -> None:
+        """A retryable refusal is neither a rejection nor a decline."""
+        agent = FakeAgent(
+            [ASSIGNED],
+            replies={
+                "request_task_redo": {
+                    "success": False,
+                    "error": "board_write_failed",
+                    "retryable": True,
+                }
+            },
+        )
+
+        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        assert (
+            outcome.status,
+            "request_task_decline" in _tools(agent),
+            agent.task,
+        ) == (
+            "error",
+            False,
+            {"id": "y"},
+        )
+
+    def test_no_card_to_send_back_is_reported_not_guessed(self, tmp_path: Path) -> None:
+        """Without ``implement_card`` or a baseline key, nothing is sent back."""
+        task = _verify_task(verification_commands=["pytest"], commit=HEAD)
+        agent = FakeAgent([{"status": "assigned", "task": task}])
+
+        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        assert (outcome.status, "request_task_redo" in _tools(agent)) == (
+            "cannot_send_back",
+            False,
+        )
+
+    def test_a_builder_that_named_no_commit_is_sent_back(self, tmp_path: Path) -> None:
+        """The builder's evidence is missing what to check: the builder's to fix."""
+        task = _verify_task(
+            verification_commands=["pytest"], **{"baseline_commit.x": BASE}
+        )
+        agent = FakeAgent([{"status": "assigned", "task": task}])
+
+        outcome = Verifier(agent, tmp_path, check=_passing).verify_one()
+
+        assert (outcome.status, agent.calls[1][1]["task_id"]) == ("rejected", "x")
+
+    def test_a_card_set_up_without_commands_is_declined(self, tmp_path: Path) -> None:
+        """Setup wrote no commands: no redo can fix that, so Y is declined."""
+        task = _verify_task(commit=HEAD, **{"baseline_commit.x": BASE})
+        agent = FakeAgent([{"status": "assigned", "task": task}])
+
+        outcome = Verifier(agent, tmp_path, check=_passing).verify_one()
+
+        assert (
+            outcome.status,
+            _tools(agent)[-1],
+            "request_task_redo" in _tools(agent),
+        ) == (
+            "declined",
+            "request_task_decline",
+            False,
+        )
+
+    def test_the_run_goes_on_after_sending_work_back(self, tmp_path: Path) -> None:
+        """A rejection releases Y, so the verifier pulls again and passes the rework."""
+        agent = FakeAgent([ASSIGNED, ASSIGNED, {"status": "drained", "reply": {}}])
+        verdicts = iter([_failing, _passing])
+
+        def check(repo: Path, plan: Plan) -> Verdict:
+            return next(verdicts)(repo, plan)
+
+        outcomes = Verifier(agent, tmp_path, check=check).run()
+
+        assert [o.status for o in outcomes] == ["rejected", "passed", "drained"]

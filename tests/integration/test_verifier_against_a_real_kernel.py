@@ -1,17 +1,18 @@
 """
-Integration test: the verifier passes good work on a real Marcus kernel server.
+Integration tests: the verifier on a real Marcus kernel server.
 
 The project's folder is a real git repository. A builder claims and closes an
 ``implement`` card with its commit as evidence; the ``verify`` card that
 depends on it carries the verification command written when the board was set
 up. The builder is not offered the verify card (ADR-0013 K12); the verifier
-is, runs the command at the builder's commit, and closes the card passed. It
+is, runs the command at the builder's commit, and closes the card passed. When
+the command fails, it sends the implement card back instead (marcus#965). It
 costs nothing: the server's model is off and the command is local.
 """
 
 import subprocess  # nosec B404 - the test's own git fixture
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 import pytest
 from marcus_toolkit import server as kernel_server
@@ -38,10 +39,8 @@ def _no_wait(seconds: float) -> None:
     """The agents never sleep in this test."""
 
 
-def test_the_verifier_passes_the_builders_work(
-    running_kernel: kernel_server.ServerUnderTest, tmp_path: Path
-) -> None:
-    """Builder closes X; it is refused Y; the verifier closes Y passed."""
+def _make_repo(tmp_path: Path) -> Tuple[Path, str]:
+    """A project repository with one commit on main, and that commit."""
     repo = tmp_path / "project"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
@@ -52,26 +51,44 @@ def test_the_verifier_passes_the_builders_work(
     (repo / "README.md").write_text("start\n")
     _git(repo, "add", "README.md")
     _git(repo, "commit", "-q", "-m", "start")
-    baseline = _git(repo, "rev-parse", "HEAD")
+    return repo, _git(repo, "rev-parse", "HEAD")
 
-    board = open_board(running_kernel.url)
-    made = board.call(
+
+def _seed(url: str, name: str, repo: Path, command: str) -> str:
+    """Create X (implement), Y (verify X, carrying the command) and Z (after Y).
+
+    Card ids are unique across the server, so each is ``<name>-x`` and so on.
+    """
+    made = open_board(url).call(
         "create_project",
         {
-            "project_name": f"verifier-{tmp_path.name}",
-            "description": "The verifier passes the builder's work (marcus#964).",
+            "project_name": name,
+            "description": f"The verifier on a real kernel ({name}).",
             "options": {
                 "mode": "new_project",
                 "provider": "sqlite",
                 "project_root": str(repo),
                 "tasks": [
-                    {"id": "x", "name": "Build the parser", "task_type": "implement"},
                     {
-                        "id": "y",
+                        "id": f"{name}-x",
+                        "name": "Build the parser",
+                        "task_type": "implement",
+                    },
+                    {
+                        "id": f"{name}-y",
                         "name": "Check the parser",
                         "task_type": "verify",
-                        "depends_on": ["x"],
-                        "inputs": {"verification_commands": [CHECK]},
+                        "depends_on": [f"{name}-x"],
+                        "inputs": {
+                            "verification_commands": [command],
+                            "implement_card": f"{name}-x",
+                        },
+                    },
+                    {
+                        "id": f"{name}-z",
+                        "name": "Ship",
+                        "task_type": "ship",
+                        "depends_on": [f"{name}-y"],
                     },
                 ],
                 "task_type_registrations": {
@@ -89,36 +106,40 @@ def test_the_verifier_passes_the_builders_work(
             },
         },
     )
-    project = str(made["project_id"])
+    return str(made["project_id"])
 
-    builder = open_agent(
-        running_kernel.url,
-        "builder",
-        project,
-        role="worker",
-        skills=["worker"],
-        sleep=_no_wait,
-    )
+
+def _agent(url: str, agent_id: str, project: str, role: str = "worker") -> Any:
+    skills = list(SKILLS) if role == ROLE else ["worker"]
+    return open_agent(url, agent_id, project, role=role, skills=skills, sleep=_no_wait)
+
+
+def _build(builder: Any, repo: Path) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
+    """The builder claims X, commits the parser on its branch and closes X."""
     claimed = builder.pull()
-    _git(repo, "checkout", "-q", "-b", "marcus/builder")
+    _git(repo, "checkout", "-q", "-B", "marcus/builder")
     (repo / "parser.py").write_text("def parse(s):\n    return s.split(',')\n")
     _git(repo, "add", "parser.py")
-    _git(repo, "commit", "-q", "-m", "parser")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "parser")
     head = _git(repo, "rev-parse", "HEAD")
     _git(repo, "checkout", "-q", "main")
     closed = builder.report(
         "completed", "built", evidence={"commit": head, "branch": "marcus/builder"}
     )
+    return claimed, closed, head
+
+
+def test_the_verifier_passes_the_builders_work(
+    running_kernel: kernel_server.ServerUnderTest, tmp_path: Path
+) -> None:
+    """Builder closes X; it is refused Y; the verifier closes Y passed."""
+    repo, baseline = _make_repo(tmp_path)
+    project = _seed(running_kernel.url, "pass", repo, CHECK)
+    builder = _agent(running_kernel.url, "builder", project)
+    claimed, closed, head = _build(builder, repo)
     builder_again = builder.pull(max_asks=1)
 
-    verifier_agent = open_agent(
-        running_kernel.url,
-        "verifier",
-        project,
-        role=ROLE,
-        skills=SKILLS,
-        sleep=_no_wait,
-    )
+    verifier_agent = _agent(running_kernel.url, "verifier", project, role=ROLE)
     outcome = Verifier(verifier_agent, repo).verify_one(max_asks=1)
 
     evidence: Dict[str, Any] = outcome.to_json()["detail"] or {}
@@ -132,4 +153,37 @@ def test_the_verifier_passes_the_builders_work(
         evidence.get("commit"),
         evidence.get("baseline") in (None, baseline),
         kernel_server.model_calls_in_log(running_kernel.log_path),
-    ) == ("x", True, None, "passed", "y", "passed", head, True, 0)
+    ) == ("pass-x", True, None, "passed", "pass-y", "passed", head, True, 0)
+
+
+def test_the_verifier_sends_failing_work_back(
+    running_kernel: kernel_server.ServerUnderTest, tmp_path: Path
+) -> None:
+    """The check fails: X goes back to the board, Y is not closed, Z waits.
+
+    On a kernel from contract 2.9.0 the redo also resets Y and releases the
+    verifier's claim on it; an older kernel leaves Y held, and the test takes
+    either, since this repository's CI runs a release from before 2.9.0.
+    """
+    repo, _ = _make_repo(tmp_path)
+    project = _seed(
+        running_kernel.url,
+        "fail",
+        repo,
+        "python -c 'raise SystemExit(5)'",
+    )
+    builder = _agent(running_kernel.url, "builder", project)
+    _build(builder, repo)
+    verifier_agent = _agent(running_kernel.url, "verifier", project, role=ROLE)
+    # The verify card names its implement card, as setup writes it, so the
+    # redo can name X on a kernel that sends no baseline.
+    outcome = Verifier(verifier_agent, repo).verify_one(max_asks=1)
+    rebuilt = builder.pull(max_asks=1)
+    shipper = _agent(running_kernel.url, "shipper", project)
+
+    assert (
+        outcome.status,
+        (rebuilt.get("task") or {}).get("id"),
+        (shipper.pull(max_asks=1).get("task") or {}).get("id"),
+        kernel_server.model_calls_in_log(running_kernel.log_path),
+    ) == ("rejected", "fail-x", None, 0)
