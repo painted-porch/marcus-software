@@ -26,13 +26,12 @@ It holds the frame the moved code has to fit (one module that talks to the kerne
 | The door's own tests, with a scripted stand-in | `tests/unit/test_kernel.py` |
 | The door against a real kernel server, model off | `tests/integration/test_door_against_a_real_kernel.py` |
 | The reader of a Claude Code session log, and the parsers it uses | `marcus_software/transcript_reader.py`, `marcus_software/worker_intent.py` |
-| The verifier, which claims "verify" cards and passes good work | `marcus_software/verifier.py` |
+| The verifier, which claims "verify" cards, passes good work and sends failed work back | `marcus_software/verifier.py` |
 
 What arrives, in the order the kernel's plan gives it:
 
 | Arrives | From the kernel's | Kernel issue |
 | --- | --- | --- |
-| The verifier sending failed work back | new here | [#965](https://github.com/painted-porch/marcus/issues/965) |
 | The checks a verifier runs, and landing passing work | `src/ai/validation/`, the git code in `src/marcus_mcp/tools/task.py` | [#928](https://github.com/painted-porch/marcus/issues/928), [#929](https://github.com/painted-porch/marcus/issues/929), [#930](https://github.com/painted-porch/marcus/issues/930) |
 | The decomposer, which turns a description into tasks | `src/marcus_mcp/tools/nlp.py` and what it calls | [#932](https://github.com/painted-porch/marcus/issues/932) |
 | One install that provides all of it | this repository | [#935](https://github.com/painted-porch/marcus/issues/935) |
@@ -64,6 +63,7 @@ It reads what to check from the `verify` card's `inputs`:
 | `verification_commands` | whoever set up the board | the commands to run, in order; never the builder's choice |
 | `commit`, or `branch` | the builder, through the kernel's handoff of its evidence | the work to check |
 | `baseline_commit.<implement card>` | the kernel, from contract 2.8.0 | the commit the builder's claim started from |
+| `implement_card` | whoever set up the board | the id of the `implement` card it checks, so failed work can be sent back; without it, the card named by the one baseline key |
 
 The kernel's handoff never overwrites a key the `verify` card already holds, so a builder cannot replace the commands that check its work.
 That holds only when the board's setup writes `verification_commands` on the `verify` card: if setup leaves them out, a builder's evidence carrying that key would fill it in through the handoff. The decomposer that sets up software boards ([#966](https://github.com/painted-porch/marcus/issues/966)) must always write them.
@@ -72,8 +72,13 @@ With a baseline, it first refuses a commit equal to the baseline (no work) or on
 When every command exits 0 it closes the card with `{"verdict": "passed", "checks": [...], "commit": ..., "baseline": ...}`; each check records the command, its exit code, its time and the end of its output.
 It makes no model calls.
 
-Only the passing path exists so far.
-On a failed check it reports progress naming the failures and does not close the card; sending the work back is [#965](https://github.com/painted-porch/marcus/issues/965).
+When a check fails, the verifier sends the work back while it still holds its own card ([#965](https://github.com/painted-porch/marcus/issues/965)).
+The order matters: closing a card releases its holder, and the kernel refuses a redo from an agent holding nothing.
+So it records the reasons with `log_decision` against its card, then calls `request_task_redo` on the `implement` card with `defect_type: implementation_gap`.
+From kernel contract 2.9.0 the kernel resets the `verify` card with the redo and releases the verifier's claim, so the card is offered again only once the work is redone, and the card waiting on it stays unclaimable meanwhile.
+The kernel allows three redos of a card; when it refuses a fourth, the verifier declines its card with `request_task_decline`: the work could not be verified.
+A card whose builder named no commit is sent back the same way; a card set up without its commands is declined, since no redo can fix that.
+On a kernel before 2.9.0 the redo is sent, but the `verify` card stays held until its claim lapses.
 It registers with the role `verifier`; a project should offer its other cards only to builders (`offered_to_roles`, kernel contract 2.7.0), because no kernel tool lets an agent hand back a card it was offered.
 
 Run it against a server, in the project's repository:
@@ -85,7 +90,7 @@ python -m marcus_software.verifier --url http://127.0.0.1:4298/mcp --project-id 
 It prints one JSON line per card and stops when the board drains.
 
 Worked example, from the zero-spend live check against kernel develop `656f49e5`: a builder closed `implement` card X with commit `d3d2d23a`; asked again, it was offered nothing; the verifier claimed `verify` card Y, ran one command at `d3d2d23a` (exit 0, 0.036 s), and closed Y passed against the kernel's baseline `08466aee`; the card waiting on Y was then claimable.
-With a command that exits 4, Y stayed open and the card behind it stayed unclaimable.
+With a builder whose parser was always wrong (kernel develop, the step 32 live check), the verifier sent X back three times, each time with X and Y back on the board and the card behind Y unclaimable, and declined Y on the fourth failure; with a parser wrong once and then fixed, Y was rejected, then passed, and the card behind it became claimable.
 
 ## The one rule: one door
 
