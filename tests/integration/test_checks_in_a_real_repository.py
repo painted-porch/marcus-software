@@ -8,12 +8,14 @@ software-building run. Nothing reaches a network or a model.
 """
 
 import subprocess  # nosec B404 - the test's own git fixture
+import sys
+import time
 from pathlib import Path
 from typing import Tuple
 
 import pytest
 
-from marcus_software.verifier import Plan, check_work
+from marcus_software.verifier import Plan, check_work, run_command
 
 pytestmark = pytest.mark.integration
 
@@ -97,3 +99,49 @@ def test_no_worktree_is_left_behind(repo: Tuple[Path, str, str]) -> None:
     check_work(root, Plan("y", head, baseline, (CHECK,)))
 
     assert _git(root, "worktree", "list").count("\n") == 0
+
+
+def test_a_timed_out_command_leaves_no_process_behind(tmp_path: Path) -> None:
+    """Codex P2 on #5: the timeout stops the command's children, not only the shell.
+
+    The command starts a child that writes a marker after 1.5 s, then waits.
+    It is stopped at 0.5 s; two seconds later the marker must not exist.
+    """
+    marker = tmp_path / "marker"
+    child = tmp_path / "child.py"
+    child.write_text(
+        "import pathlib, time\n"
+        "time.sleep(1.5)\n"
+        f"pathlib.Path({str(marker)!r}).write_text('late')\n"
+    )
+    parent = tmp_path / "parent.py"
+    parent.write_text(
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, {str(child)!r}])\n"
+        "time.sleep(5)\n"
+    )
+    command = f"{sys.executable} {parent}"
+
+    result = run_command(command, tmp_path, timeout=0.5)
+    time.sleep(2.0)
+
+    assert (result.exit_code, marker.exists()) == (-1, False)
+
+
+def test_output_that_is_not_text_is_kept_not_fatal(tmp_path: Path) -> None:
+    """Codex P2 on #5: a byte the encoding cannot read does not crash the check."""
+    command = (
+        f"{sys.executable} -c \"import os; os.write(1, bytes([255])); print('ok')\""
+    )
+
+    result = run_command(command, tmp_path, timeout=30)
+
+    assert (
+        result.exit_code,
+        "ok" in result.output_tail,
+        "�" in result.output_tail,
+    ) == (
+        0,
+        True,
+        True,
+    )

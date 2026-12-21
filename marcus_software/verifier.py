@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import signal
 import subprocess  # nosec B404 - the verifier runs git and the card's commands
 import sys
 import tempfile
@@ -273,7 +275,12 @@ def run_command(command: str, cwd: Path, timeout: float) -> CheckResult:
     Run one verification command in ``cwd`` through the shell.
 
     The command is written on the verify card when the board is set up, as a
-    shell command line, so it is run as one.
+    shell command line, so it is run as one. It runs in a process group of its
+    own, and that whole group is stopped when the command ends or times out,
+    so no process it started outlives the check or the worktree (Codex P2 on
+    marcus-software#5). Its output is read as bytes and decoded with
+    replacement characters, so output the encoding cannot read is kept, not
+    fatal.
 
     Parameters
     ----------
@@ -287,32 +294,55 @@ def run_command(command: str, cwd: Path, timeout: float) -> CheckResult:
     Returns
     -------
     CheckResult
-        Its exit status, time and output tail.
+        Its exit status (-1 when it timed out or could not start), time and
+        output tail.
     """
     started = time.monotonic()
     try:
-        done = subprocess.run(  # nosec B602 - the card's own setup-written command
+        process = subprocess.Popen(  # nosec B602 - the card's own setup-written command
             command,
             shell=True,
             cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        code, output = done.returncode, (done.stdout or "") + (done.stderr or "")
-    except subprocess.TimeoutExpired as expired:
-        # What it printed before it was stopped may come back as bytes.
-        code = -1
-        output = (
-            _text(expired.stdout)
-            + _text(expired.stderr)
-            + f"\n[stopped after {timeout:g} s]"
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
     except OSError as error:
-        code, output = -1, f"[could not start: {error}]"
+        return CheckResult(
+            command, -1, time.monotonic() - started, f"[could not start: {error}]"
+        )
+    try:
+        captured, _ = process.communicate(timeout=timeout)
+        code = process.returncode
+        output = _text(captured)
+    except subprocess.TimeoutExpired:
+        _stop_group(process)
+        captured = _drain(process)
+        code = -1
+        output = _text(captured) + f"\n[stopped after {timeout:g} s]"
+    finally:
+        _stop_group(process)
     elapsed = time.monotonic() - started
     return CheckResult(command, code, elapsed, output[-OUTPUT_TAIL:])
+
+
+def _stop_group(process: "subprocess.Popen[bytes]") -> None:
+    """Kill every process in the command's group; a group already gone is fine."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _drain(process: "subprocess.Popen[bytes]") -> bytes:
+    """Read what a stopped command printed, and reap it."""
+    try:
+        captured, _ = process.communicate(timeout=10)
+        return captured or b""
+    except subprocess.TimeoutExpired:
+        # A process that left the group still holds the pipe; give up on it.
+        process.kill()
+        return b""
 
 
 def _text(value: Any) -> str:

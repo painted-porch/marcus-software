@@ -45,6 +45,10 @@ def test_the_verifier_passes_the_builders_work(
     repo = tmp_path / "project"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
+    # The kernel commits the builder's work onto main when X closes, so the
+    # repository needs an identity of its own, as a real project's has.
+    _git(repo, "config", "user.name", "builder")
+    _git(repo, "config", "user.email", "builder@example.invalid")
     (repo / "README.md").write_text("start\n")
     _git(repo, "add", "README.md")
     _git(repo, "commit", "-q", "-m", "start")
