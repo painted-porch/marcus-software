@@ -1,0 +1,607 @@
+"""
+The verifier: an agent that claims ``verify`` cards and passes good work.
+
+Verification is a card (painted-porch/marcus, decided 2026-11-13). A builder
+closes an ``implement`` card on its own evidence; a ``verify`` card that
+depends on it is offered to a different agent, never the builder nor the
+builder's vendor (ADR-0013 K12). This module is that agent, for software.
+
+What it checks comes from the verify card's ``inputs``:
+
+- ``verification_commands``: the commands to run, written on the verify card
+  when the board was set up. They are part of the task contract, never the
+  builder's choice: a builder that chose its own checker's tests could game
+  them (the Multi-Agency Proclamation, v2, after painted-porch/marcus#636).
+  The kernel's handoff never overwrites a key the verify card already holds,
+  so the builder's evidence cannot replace them.
+- ``commit`` (or, failing that, ``branch``): the builder's work, from the
+  implement card's evidence, which the kernel's handoff copies in.
+- ``baseline_commit.<implement card id>``: the commit the builder's claim
+  started from, which the kernel writes in from contract 2.8.0
+  (painted-porch/marcus#962). Older kernels send none and the work is still
+  checked, without the range test.
+
+The commands run at the builder's commit in a fresh detached worktree, so the
+builders' own checkouts are never touched. When every command exits 0 the
+card closes with ``{"verdict": "passed", "checks": [...], ...}``.
+
+This is the passing path only (painted-porch/marcus#964). Sending failed work
+back is step 3.4 (#965): until then a failed check is reported as progress,
+the card is not closed, and the claim lapses back to the board. The verifier
+makes no model calls.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess  # nosec B404 - the verifier runs git and the card's commands
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+
+#: The card type this agent checks.
+VERIFY_TYPE = "verify"
+#: The role and skills it registers with (contract 2.7.0 offers by role).
+ROLE = "verifier"
+SKILLS: Tuple[str, ...] = ("verify",)
+#: The verify card's input that lists the commands to run.
+COMMANDS_KEY = "verification_commands"
+#: The prefix of the kernel's baseline keys (contract 2.8.0).
+BASELINE_PREFIX = "baseline_commit."
+#: Seconds one command may run.
+COMMAND_TIMEOUT = 900.0
+#: Characters of a command's output kept in the evidence.
+OUTPUT_TAIL = 2000
+
+
+class PlanError(ValueError):
+    """The verify card does not say enough to check anything; the message says why."""
+
+
+@dataclass(frozen=True)
+class Plan:
+    """
+    What one verify card asks for.
+
+    Parameters
+    ----------
+    card_id : str
+        The verify card.
+    commit : str
+        The builder's commit, or its branch when it named no commit.
+    baseline : Optional[str]
+        The commit the builder's claim started from, when the kernel sent one.
+    commands : Tuple[str, ...]
+        The verification commands, in order.
+    """
+
+    card_id: str
+    commit: str
+    baseline: Optional[str]
+    commands: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """
+    One command's run.
+
+    Parameters
+    ----------
+    command : str
+        The command as written on the card.
+    exit_code : int
+        Its exit status; -1 when it timed out or could not start.
+    seconds : float
+        How long it ran.
+    output_tail : str
+        The end of what it printed, stdout and stderr together.
+    """
+
+    command: str
+    exit_code: int
+    seconds: float
+    output_tail: str
+
+    def to_evidence(self) -> Dict[str, Any]:
+        """Return the check as one entry of the close's ``checks``."""
+        return {
+            "command": self.command,
+            "exit_code": self.exit_code,
+            "seconds": round(self.seconds, 3),
+            "output_tail": self.output_tail,
+        }
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """
+    The outcome of checking one card's work.
+
+    Parameters
+    ----------
+    passed : bool
+        Every command exited 0 and the commit was the builder's own work.
+    commit : str
+        The commit checked, resolved to its full id when it could be.
+    baseline : Optional[str]
+        The baseline it was checked against, when there was one.
+    checks : Tuple[CheckResult, ...]
+        Each command's run; empty when nothing could run.
+    reasons : Tuple[str, ...]
+        Why it did not pass; empty when it passed.
+    """
+
+    passed: bool
+    commit: str
+    baseline: Optional[str]
+    checks: Tuple[CheckResult, ...]
+    reasons: Tuple[str, ...]
+
+    def to_evidence(self) -> Dict[str, Any]:
+        """Return the verdict as the close's evidence."""
+        return {
+            "verdict": "passed" if self.passed else "rejected",
+            "checks": [check.to_evidence() for check in self.checks],
+            "commit": self.commit,
+            "baseline": self.baseline,
+            "reasons": list(self.reasons),
+        }
+
+
+def plan_for(task: Dict[str, Any]) -> Plan:
+    """
+    Read what a verify card asks to be checked.
+
+    Parameters
+    ----------
+    task : Dict[str, Any]
+        The card as a pull offers it, with its ``inputs``.
+
+    Returns
+    -------
+    Plan
+        The card, the commit, the baseline and the commands.
+
+    Raises
+    ------
+    PlanError
+        When the commands, or the commit to check, are missing or malformed,
+        or the card carries more than one baseline.
+    """
+    inputs = task.get("inputs") or {}
+    commands = inputs.get(COMMANDS_KEY)
+    if (
+        not isinstance(commands, list)
+        or not commands
+        or not all(isinstance(c, str) and c.strip() for c in commands)
+    ):
+        raise PlanError(
+            f"the card's inputs carry no {COMMANDS_KEY} list of commands; they are "
+            "written on the verify card when the board is set up"
+        )
+    commit = inputs.get("commit") or inputs.get("branch")
+    if not isinstance(commit, str) or not commit.strip():
+        raise PlanError(
+            "the card's inputs name no commit or branch to check; the builder's "
+            "evidence carries them through the handoff"
+        )
+    baselines = {
+        key: value
+        for key, value in inputs.items()
+        if key.startswith(BASELINE_PREFIX) and isinstance(value, str) and value
+    }
+    if len(baselines) > 1:
+        raise PlanError(
+            f"the card carries {len(baselines)} baselines "
+            f"({', '.join(sorted(baselines))}); a verify card checks one implement card"
+        )
+    baseline = next(iter(baselines.values()), None)
+    for name, ref in (("commit", commit.strip()), ("baseline", baseline)):
+        if ref is not None and (ref.startswith("-") or any(ch.isspace() for ch in ref)):
+            # The builder writes the commit; git would read a leading '-' as
+            # an option rather than a revision.
+            raise PlanError(f"the {name} {ref!r} would be read by git as an option")
+    return Plan(
+        str(task.get("id", "")),
+        commit.strip(),
+        baseline,
+        tuple(c.strip() for c in commands),
+    )
+
+
+class Git(Protocol):
+    """The git questions ``check_work`` asks."""
+
+    def resolve(self, repo: Path, ref: str) -> Optional[str]:
+        """Return the commit id ``ref`` names, or None."""
+
+    def is_ancestor(self, repo: Path, older: str, newer: str) -> bool:
+        """Say whether ``older`` is an ancestor of ``newer``."""
+
+    def add_worktree(self, repo: Path, where: Path, commit: str) -> None:
+        """Check ``commit`` out, detached, at ``where``."""
+
+    def remove_worktree(self, repo: Path, where: Path) -> None:
+        """Remove the worktree at ``where``."""
+
+
+class RealGit:
+    """``Git`` by running the ``git`` command."""
+
+    def _git(self, repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # nosec B603 B607 - fixed git argv, no shell
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+    def resolve(self, repo: Path, ref: str) -> Optional[str]:
+        """Return the commit id ``ref`` names, or None."""
+        done = self._git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        out = done.stdout.strip()
+        return out if done.returncode == 0 and out else None
+
+    def is_ancestor(self, repo: Path, older: str, newer: str) -> bool:
+        """Say whether ``older`` is an ancestor of ``newer``."""
+        return (
+            self._git(repo, "merge-base", "--is-ancestor", older, newer).returncode == 0
+        )
+
+    def add_worktree(self, repo: Path, where: Path, commit: str) -> None:
+        """Check ``commit`` out, detached, at ``where``."""
+        done = self._git(repo, "worktree", "add", "--detach", str(where), commit)
+        if done.returncode != 0:
+            raise RuntimeError(f"git worktree add failed: {done.stderr.strip()}")
+
+    def remove_worktree(self, repo: Path, where: Path) -> None:
+        """Remove the worktree at ``where``, and its record."""
+        self._git(repo, "worktree", "remove", "--force", str(where))
+        shutil.rmtree(where, ignore_errors=True)
+        self._git(repo, "worktree", "prune")
+
+
+def run_command(command: str, cwd: Path, timeout: float) -> CheckResult:
+    """
+    Run one verification command in ``cwd`` through the shell.
+
+    The command is written on the verify card when the board is set up, as a
+    shell command line, so it is run as one.
+
+    Parameters
+    ----------
+    command : str
+        The command line.
+    cwd : Path
+        The worktree it runs in.
+    timeout : float
+        Seconds before it is stopped.
+
+    Returns
+    -------
+    CheckResult
+        Its exit status, time and output tail.
+    """
+    started = time.monotonic()
+    try:
+        done = subprocess.run(  # nosec B602 - the card's own setup-written command
+            command,
+            shell=True,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        code, output = done.returncode, (done.stdout or "") + (done.stderr or "")
+    except subprocess.TimeoutExpired as expired:
+        # What it printed before it was stopped may come back as bytes.
+        code = -1
+        output = (
+            _text(expired.stdout)
+            + _text(expired.stderr)
+            + f"\n[stopped after {timeout:g} s]"
+        )
+    except OSError as error:
+        code, output = -1, f"[could not start: {error}]"
+    elapsed = time.monotonic() - started
+    return CheckResult(command, code, elapsed, output[-OUTPUT_TAIL:])
+
+
+def _text(value: Any) -> str:
+    """Return captured output as text, whether it came back as bytes or str."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode(errors="replace")
+    return str(value)
+
+
+Runner = Callable[[str, Path, float], CheckResult]
+
+
+def check_work(
+    repo: Path,
+    plan: Plan,
+    *,
+    git: Optional[Git] = None,
+    run: Runner = run_command,
+    timeout: float = COMMAND_TIMEOUT,
+) -> Verdict:
+    """
+    Check one card's work: the builder's commit, then every command at it.
+
+    Parameters
+    ----------
+    repo : Path
+        The project's git repository, which holds the builders' commits.
+    plan : Plan
+        What the card asks for.
+    git : Optional[Git]
+        How git is asked; the real ``git`` command by default.
+    run : Runner
+        How a command is run; tests pass a stand-in.
+    timeout : float
+        Seconds each command may run.
+
+    Returns
+    -------
+    Verdict
+        Passed only when the commit is the builder's own work since its
+        baseline and every command exited 0.
+    """
+    git = git if git is not None else RealGit()
+    commit = git.resolve(repo, plan.commit)
+    if commit is None:
+        return Verdict(
+            False,
+            plan.commit,
+            plan.baseline,
+            (),
+            (f"the repository has no commit {plan.commit!r}",),
+        )
+    if plan.baseline is not None:
+        baseline = git.resolve(repo, plan.baseline) or plan.baseline
+        if baseline == commit:
+            return Verdict(
+                False,
+                commit,
+                plan.baseline,
+                (),
+                ("no commits since the claim's baseline; there is no work to check",),
+            )
+        if not git.is_ancestor(repo, baseline, commit):
+            return Verdict(
+                False,
+                commit,
+                plan.baseline,
+                (),
+                (
+                    f"commit {commit} does not descend from the claim's "
+                    f"baseline {baseline}",
+                ),
+            )
+    where = Path(tempfile.mkdtemp(prefix=f"verify-{plan.card_id or 'card'}-"))
+    checks: List[CheckResult] = []
+    try:
+        try:
+            git.add_worktree(repo, where, commit)
+        except Exception as error:  # noqa: BLE001 - a failed checkout is a verdict
+            return Verdict(
+                False,
+                commit,
+                plan.baseline,
+                (),
+                (f"could not check {commit} out: {error}",),
+            )
+        for command in plan.commands:
+            checks.append(run(command, where, timeout))
+    finally:
+        git.remove_worktree(repo, where)
+    failed = tuple(
+        f"{c.command!r} exited {c.exit_code}" for c in checks if c.exit_code != 0
+    )
+    return Verdict(not failed, commit, plan.baseline, tuple(checks), failed)
+
+
+class Agent(Protocol):
+    """The parts of the toolkit's ``BoardAgent`` the verifier uses."""
+
+    def pull(
+        self, absorb: bool = False, max_asks: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Ask for work."""
+
+    def report(self, status: str, message: str, **kwargs: Any) -> Dict[str, Any]:
+        """Report on the held card."""
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """
+    What one pull came to.
+
+    Parameters
+    ----------
+    status : str
+        ``passed``, ``failed``, ``cannot_verify``, ``not_a_verify_card``,
+        ``retry``, ``drained``, ``error`` or ``holding``.
+    card_id : Optional[str]
+        The card it concerned, if any.
+    detail : Any
+        The verdict, the reason, or the board's reply.
+    """
+
+    status: str
+    card_id: Optional[str] = None
+    detail: Any = None
+
+    def to_json(self) -> Dict[str, Any]:
+        """Return the outcome as one JSON-ready record."""
+        detail = self.detail
+        if isinstance(detail, Verdict):
+            detail = detail.to_evidence()
+        return {"status": self.status, "card": self.card_id, "detail": detail}
+
+
+#: The outcomes after which ``run`` stops.
+STOPPING = ("drained", "error", "not_a_verify_card", "holding")
+
+
+class Verifier:
+    """
+    Pull verify cards and pass the good work.
+
+    Parameters
+    ----------
+    agent : Agent
+        A registered or registrable agent shell (``marcus_software.kernel.open_agent``).
+    repo : Path
+        The project's git repository.
+    check : Callable[[Path, Plan], Verdict]
+        How one card's work is checked; ``check_work`` by default.
+    """
+
+    def __init__(
+        self,
+        agent: Agent,
+        repo: Path,
+        check: Callable[[Path, Plan], Verdict] = check_work,
+    ) -> None:
+        self.agent = agent
+        self.repo = repo
+        self.check = check
+
+    def verify_one(
+        self, absorb: bool = True, max_asks: Optional[int] = None
+    ) -> Outcome:
+        """
+        Pull one card and deal with it.
+
+        Parameters
+        ----------
+        absorb : bool
+            Wait out "ask again" replies.
+        max_asks : Optional[int]
+            Stop waiting after this many asks.
+
+        Returns
+        -------
+        Outcome
+            What happened.
+        """
+        pulled = self.agent.pull(absorb=absorb, max_asks=max_asks)
+        status = pulled.get("status")
+        if status != "assigned":
+            return Outcome(str(status), detail=pulled.get("reply"))
+        task = pulled.get("task") or {}
+        card_id = task.get("id")
+        if task.get("task_type") != VERIFY_TYPE:
+            # No tool in the kernel contract lets an agent hand a card back;
+            # leaving it untouched lets its claim lapse to the board. A
+            # project keeps such cards from a verifier with offered_to_roles.
+            return Outcome(
+                "not_a_verify_card",
+                card_id,
+                f"offered a {task.get('task_type')!r} card; the project should offer "
+                f"it only to builders (offered_to_roles, kernel contract 2.7.0)",
+            )
+        try:
+            plan = plan_for(task)
+        except PlanError as error:
+            self.agent.report("in_progress", f"Cannot verify: {error}", progress=0)
+            return Outcome("cannot_verify", card_id, str(error))
+        verdict = self.check(self.repo, plan)
+        if not verdict.passed:
+            self.agent.report(
+                "in_progress",
+                "Checks failed: "
+                + "; ".join(verdict.reasons)
+                + ". Sending the work back is not built yet"
+                " (painted-porch/marcus#965).",
+                progress=50,
+            )
+            return Outcome("failed", card_id, verdict)
+        reply = self.agent.report(
+            "completed",
+            f"Passed {len(verdict.checks)} checks at {verdict.commit}.",
+            evidence=verdict.to_evidence(),
+        )
+        if reply.get("success") is False:
+            return Outcome("error", card_id, reply)
+        return Outcome("passed", card_id, verdict)
+
+    def run(
+        self, max_asks: Optional[int] = None, limit: Optional[int] = None
+    ) -> List[Outcome]:
+        """
+        Verify cards until the board drains, or something stops the run.
+
+        Parameters
+        ----------
+        max_asks : Optional[int]
+            Stop waiting for work after this many asks per pull.
+        limit : Optional[int]
+            Stop after this many pulls.
+
+        Returns
+        -------
+        List[Outcome]
+            One per pull, in order.
+        """
+        outcomes: List[Outcome] = []
+        while limit is None or len(outcomes) < limit:
+            outcome = self.verify_one(absorb=True, max_asks=max_asks)
+            outcomes.append(outcome)
+            if outcome.status in STOPPING or outcome.status == "retry":
+                break
+        return outcomes
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """
+    Run the verifier from the command line.
+
+    Parameters
+    ----------
+    argv : Optional[Sequence[str]]
+        The arguments; ``sys.argv`` by default.
+
+    Returns
+    -------
+    int
+        0 when every pull ended passed, retry or drained; 1 otherwise.
+    """
+    from marcus_software.kernel import open_agent
+
+    parser = argparse.ArgumentParser(prog="python -m marcus_software.verifier")
+    parser.add_argument("--url", required=True, help="the Marcus server's MCP endpoint")
+    parser.add_argument("--project-id", required=True)
+    parser.add_argument("--agent-id", default="verifier")
+    parser.add_argument(
+        "--repo", required=True, type=Path, help="the project's git repository"
+    )
+    parser.add_argument("--max-asks", type=int, default=None)
+    parser.add_argument("--limit", type=int, default=None)
+    args = parser.parse_args(argv)
+    agent = open_agent(
+        args.url, args.agent_id, args.project_id, role=ROLE, skills=SKILLS
+    )
+    outcomes = Verifier(agent, args.repo.resolve()).run(
+        max_asks=args.max_asks, limit=args.limit
+    )
+    for outcome in outcomes:
+        print(json.dumps(outcome.to_json(), default=str), flush=True)
+    good = {"passed", "retry", "drained"}
+    return 0 if all(o.status in good for o in outcomes) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

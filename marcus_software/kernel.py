@@ -12,7 +12,9 @@ this module takes more than the declared names.
 
 The door is small on purpose. ``open_board`` makes the MCP handshake once and
 returns a ``Board``; ``Board.call`` sends one tool call and returns the
-kernel's reply. Code that moves here from the kernel reaches the board
+kernel's reply. ``open_agent`` makes the same handshake and returns the
+toolkit's pull-loop agent shell, for code that works cards the way any agent
+does: register, pull, report. Code that moves here from the kernel reaches the board
 through these two and adds what it needs to this module, never beside it.
 
 Two rules hold for every call. A call is sent once: the kernel may already
@@ -23,8 +25,10 @@ mid-transfer, which the toolkit lets through as ``http.client.HTTPException``.
 """
 
 import http.client
-from typing import Any, Dict, Optional, Protocol
+import time
+from typing import Any, Callable, Dict, Optional, Protocol, Sequence
 
+from marcus_toolkit.agent import BoardAgent
 from marcus_toolkit.client import MarcusClientError, MarcusMCPClient
 
 #: Seconds one request may take before the toolkit gives up on it.
@@ -43,6 +47,20 @@ class ToolClient(Protocol):
         self, name: str, arguments: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """Call a tool and return its reply body, raising when there is none."""
+
+
+class AgentClient(Protocol):
+    """What the toolkit's agent shell needs from a client."""
+
+    last_error: str
+
+    def connect(self) -> bool:
+        """Perform the MCP handshake; False with ``last_error`` set on failure."""
+
+    def call_tool(
+        self, name: str, arguments: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Call a tool and return its reply body, or None when there is none."""
 
 
 class BoardConnectionError(ConnectionError):
@@ -132,11 +150,71 @@ def open_board(
     return Board(tool_client)
 
 
+def open_agent(
+    url: str,
+    agent_id: str,
+    project_id: str,
+    *,
+    role: str,
+    skills: Sequence[str],
+    client: Optional[AgentClient] = None,
+    timeout: float = REQUEST_TIMEOUT,
+    sleep: Callable[[float], None] = time.sleep,
+) -> BoardAgent:
+    """
+    Connect to a Marcus server and return an agent that works its cards.
+
+    Parameters
+    ----------
+    url : str
+        The server's MCP HTTP endpoint.
+    agent_id : str
+        The agent's id on the board.
+    project_id : str
+        The project it registers to; Marcus offers work only to an agent
+        registered with a project.
+    role : str
+        The role sent on registration. A kernel from contract 2.7.0 offers a
+        card type that declares ``offered_to_roles`` only to those roles.
+    skills : Sequence[str]
+        The skills sent on registration.
+    client : Optional[AgentClient]
+        A client to use instead of a new ``MarcusMCPClient``; for tests.
+    timeout : float
+        Seconds each request may take.
+    sleep : Callable[[float], None]
+        How the agent waits out "ask again" replies; tests pass a stub.
+
+    Returns
+    -------
+    BoardAgent
+        The toolkit's agent shell, connected and not yet registered.
+
+    Raises
+    ------
+    BoardConnectionError
+        When the handshake fails; the message carries the toolkit's reason.
+    """
+    agent_client: AgentClient = (
+        client if client is not None else MarcusMCPClient(url, timeout=timeout)
+    )
+    if not agent_client.connect():
+        raise BoardConnectionError(
+            f"could not connect to Marcus at {url}: {agent_client.last_error}"
+        )
+    return BoardAgent(
+        agent_client, agent_id, project_id, role=role, skills=skills, sleep=sleep
+    )
+
+
 __all__ = [
+    "AgentClient",
     "Board",
+    "BoardAgent",
     "BoardConnectionError",
     "MarcusClientError",
     "REQUEST_TIMEOUT",
     "ToolClient",
+    "open_agent",
     "open_board",
 ]

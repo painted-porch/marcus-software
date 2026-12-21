@@ -38,11 +38,13 @@ REPO_DIR = PACKAGE_DIR.parent
 #: The top-level names a Marcus kernel installs. Importing either is importing
 #: kernel code.
 KERNEL_PACKAGES = ("src", "marcus_mcp")
-#: The whole surface: the toolkit's MCP client and the error it raises. A
-#: later step that needs more of the toolkit adds the name here, in the same
-#: pull request that starts using it.
+#: The whole surface: the toolkit's MCP client, the error it raises, and its
+#: pull-loop agent shell (the verifier, painted-porch/marcus#964). A later step
+#: that needs more of the toolkit adds the name here, in the same pull request
+#: that starts using it.
 DECLARED: Dict[str, Set[str]] = {
     "marcus_toolkit.client": {"MarcusClientError", "MarcusMCPClient"},
+    "marcus_toolkit.agent": {"BoardAgent"},
 }
 
 
