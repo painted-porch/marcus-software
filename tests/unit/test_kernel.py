@@ -13,7 +13,12 @@ import pytest
 from marcus_toolkit.client import MarcusClientError
 
 from marcus_software import kernel
-from marcus_software.kernel import Board, BoardConnectionError, open_board
+from marcus_software.kernel import (
+    Board,
+    BoardConnectionError,
+    open_agent,
+    open_board,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -180,3 +185,57 @@ class TestBoardCall:
             Board(client).call("create_project", {"project_name": "demo"})
 
         assert len(client.calls) == 1
+
+
+class AgentClient(ScriptedClient):
+    """A stand-in that also answers ``call_tool``, as the agent shell calls it."""
+
+    def call_tool(
+        self, name: str, arguments: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Record the call and replay the next scripted reply."""
+        return self.call(name, arguments)
+
+
+class TestOpenAgent:
+    """``open_agent`` connects once and hands back the toolkit's agent shell."""
+
+    def test_the_agent_registers_with_the_role_and_skills_given(self, url: str) -> None:
+        """The shell sends the role and skills on its first pull."""
+        client = AgentClient(
+            replies=[{"success": True}, {"success": True, "data": []}],
+        )
+        agent = open_agent(
+            url,
+            "verifier-1",
+            "proj-1",
+            role="verifier",
+            skills=["verify"],
+            client=client,
+        )
+
+        agent.register()
+
+        assert (
+            client.calls[0][0],
+            client.calls[0][1]["role"],
+            client.calls[0][1]["skills"],
+        ) == (
+            "register_agent",
+            "verifier",
+            ["verify"],
+        )
+
+    def test_a_failed_handshake_says_why(self, url: str, refusal: str) -> None:
+        """The toolkit's reason reaches the caller, as for ``open_board``."""
+        client = AgentClient(connects=False, refusal=refusal)
+
+        with pytest.raises(BoardConnectionError, match="404"):
+            open_agent(
+                url,
+                "verifier-1",
+                "proj-1",
+                role="verifier",
+                skills=["verify"],
+                client=client,
+            )

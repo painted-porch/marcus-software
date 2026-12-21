@@ -17,7 +17,7 @@ It moves here one small step at a time, and the kernel ends up knowing nothing a
 ## Status
 
 The repository was created on 2026-12-11.
-It holds the frame the moved code has to fit (one module that talks to the kernel, a test that fails if anything else does, and CI that runs both against a released kernel) and the first code to arrive from the kernel, the reader of Claude Code's session logs.
+It holds the frame the moved code has to fit (one module that talks to the kernel, a test that fails if anything else does, and CI that runs both against a released kernel), the first code to arrive from the kernel, the reader of Claude Code's session logs, and the first new piece, a verifier agent that passes good work.
 
 | Here now | File |
 | --- | --- |
@@ -26,12 +26,13 @@ It holds the frame the moved code has to fit (one module that talks to the kerne
 | The door's own tests, with a scripted stand-in | `tests/unit/test_kernel.py` |
 | The door against a real kernel server, model off | `tests/integration/test_door_against_a_real_kernel.py` |
 | The reader of a Claude Code session log, and the parsers it uses | `marcus_software/transcript_reader.py`, `marcus_software/worker_intent.py` |
+| The verifier, which claims "verify" cards and passes good work | `marcus_software/verifier.py` |
 
 What arrives, in the order the kernel's plan gives it:
 
 | Arrives | From the kernel's | Kernel issue |
 | --- | --- | --- |
-| A verifier agent that claims "verify" tasks and checks the work | new here | [#964](https://github.com/painted-porch/marcus/issues/964) |
+| The verifier sending failed work back | new here | [#965](https://github.com/painted-porch/marcus/issues/965) |
 | The checks a verifier runs, and landing passing work | `src/ai/validation/`, the git code in `src/marcus_mcp/tools/task.py` | [#928](https://github.com/painted-porch/marcus/issues/928), [#929](https://github.com/painted-porch/marcus/issues/929), [#930](https://github.com/painted-porch/marcus/issues/930) |
 | The decomposer, which turns a description into tasks | `src/marcus_mcp/tools/nlp.py` and what it calls | [#932](https://github.com/painted-porch/marcus/issues/932) |
 | One install that provides all of it | this repository | [#935](https://github.com/painted-porch/marcus/issues/935) |
@@ -51,6 +52,41 @@ Claude Code's documentation says this log format is internal and can change in a
 
 Worked example, from the logs of a real run on 2026-12-19 (three workers, six sessions): the reader returns 39 calls and 2,119,048 tokens, the same 39 calls, token for token and card for card, that the kernel's reader wrote to a ledger from the same logs.
 
+### The verifier
+
+In a software-building run, a builder closes an `implement` card on its own evidence, and a `verify` card that depends on it carries the verdict.
+The kernel never offers that `verify` card to the builder or the builder's vendor; `marcus_software/verifier.py` is the agent that takes it.
+
+It reads what to check from the `verify` card's `inputs`:
+
+| Input | Written by | What it is |
+| --- | --- | --- |
+| `verification_commands` | whoever set up the board | the commands to run, in order; never the builder's choice |
+| `commit`, or `branch` | the builder, through the kernel's handoff of its evidence | the work to check |
+| `baseline_commit.<implement card>` | the kernel, from contract 2.8.0 | the commit the builder's claim started from |
+
+The kernel's handoff never overwrites a key the `verify` card already holds, so a builder cannot replace the commands that check its work.
+That holds only when the board's setup writes `verification_commands` on the `verify` card: if setup leaves them out, a builder's evidence carrying that key would fill it in through the handoff. The decomposer that sets up software boards ([#966](https://github.com/painted-porch/marcus/issues/966)) must always write them.
+The verifier checks the builder's commit out in a fresh, detached git worktree, so no builder's checkout is touched, and runs each command there.
+With a baseline, it first refuses a commit equal to the baseline (no work) or one that does not descend from it.
+When every command exits 0 it closes the card with `{"verdict": "passed", "checks": [...], "commit": ..., "baseline": ...}`; each check records the command, its exit code, its time and the end of its output.
+It makes no model calls.
+
+Only the passing path exists so far.
+On a failed check it reports progress naming the failures and does not close the card; sending the work back is [#965](https://github.com/painted-porch/marcus/issues/965).
+It registers with the role `verifier`; a project should offer its other cards only to builders (`offered_to_roles`, kernel contract 2.7.0), because no kernel tool lets an agent hand back a card it was offered.
+
+Run it against a server, in the project's repository:
+
+```
+python -m marcus_software.verifier --url http://127.0.0.1:4298/mcp --project-id <project> --repo <project folder>
+```
+
+It prints one JSON line per card and stops when the board drains.
+
+Worked example, from the zero-spend live check against kernel develop `656f49e5`: a builder closed `implement` card X with commit `d3d2d23a`; asked again, it was offered nothing; the verifier claimed `verify` card Y, ran one command at `d3d2d23a` (exit 0, 0.036 s), and closed Y passed against the kernel's baseline `08466aee`; the card waiting on Y was then claimable.
+With a command that exits 4, Y stayed open and the card behind it stayed unclaimable.
+
 ## The one rule: one door
 
 An extension reaches the kernel the way any other client does: over MCP (Model Context Protocol, the wire protocol agents use to call the server's tools), through the [`marcus-toolkit`](https://github.com/painted-porch/marcus-toolkit) client, against a released kernel.
@@ -59,7 +95,7 @@ It never imports kernel code.
 In this repository that rule is one module and one test.
 
 - `marcus_software/kernel.py` is the only module that imports anything from Marcus.
-  It takes exactly two names from the toolkit: `MarcusMCPClient` and `MarcusClientError`.
+  It takes exactly three names from the toolkit: `MarcusMCPClient`, `MarcusClientError` and `BoardAgent`, the toolkit's pull-loop agent shell, which the verifier works its cards through.
 - `tests/unit/test_kernel_surface.py` fails if any other module imports the toolkit, if any file in the package or its tests imports the kernel's own packages (`src`, `marcus_mcp`), or if `kernel.py` takes a name that is not on the declared list.
 
 Worked example: a module moved here from the kernel still contains `from src.core.models import Task`.
@@ -68,13 +104,16 @@ The fix is to carry what the module needs in a tool's reply, not to import it.
 
 A later step that needs more of the toolkit adds the name to the guard's declared list in the same pull request that starts using it, so the list is always the whole dependency.
 
-The door itself is two things:
+The door itself is three things:
 
 ```python
-from marcus_software.kernel import open_board
+from marcus_software.kernel import open_agent, open_board
 
 board = open_board("http://127.0.0.1:4298/mcp")   # one MCP handshake
 reply = board.call("ping", {"echo": "hello"})     # one tool call, sent once
+
+agent = open_agent("http://127.0.0.1:4298/mcp", "verifier", "<project>",
+                   role="verifier", skills=["verify"])  # the toolkit's agent shell
 ```
 
 A call is sent once and never repeated by the door, because the kernel may already have acted on a call whose reply was lost.
