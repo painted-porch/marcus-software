@@ -779,7 +779,10 @@ class Verifier:
         self.agent.lease_epoch = None
 
     def run(
-        self, max_asks: Optional[int] = None, limit: Optional[int] = None
+        self,
+        max_asks: Optional[int] = None,
+        limit: Optional[int] = None,
+        on_outcome: Optional[Callable[[Outcome], None]] = None,
     ) -> List[Outcome]:
         """
         Verify cards until the board drains, or something stops the run.
@@ -790,6 +793,10 @@ class Verifier:
             Stop waiting for work after this many asks per pull.
         limit : Optional[int]
             Stop after this many pulls.
+        on_outcome : Optional[Callable[[Outcome], None]]
+            Called with each outcome as soon as it happens, so a run's log
+            shows each card when it is worked rather than when the board
+            drains (marcus#967).
 
         Returns
         -------
@@ -800,6 +807,8 @@ class Verifier:
         while limit is None or len(outcomes) < limit:
             outcome = self.verify_one(absorb=True, max_asks=max_asks)
             outcomes.append(outcome)
+            if on_outcome is not None:
+                on_outcome(outcome)
             if outcome.status in STOPPING or outcome.status == "retry":
                 break
         return outcomes
@@ -834,11 +843,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     agent = open_agent(
         args.url, args.agent_id, args.project_id, role=ROLE, skills=SKILLS
     )
-    outcomes = Verifier(agent, args.repo.resolve()).run(
-        max_asks=args.max_asks, limit=args.limit
-    )
-    for outcome in outcomes:
+
+    def print_line(outcome: Outcome) -> None:
         print(json.dumps(outcome.to_json(), default=str), flush=True)
+
+    outcomes = Verifier(agent, args.repo.resolve()).run(
+        max_asks=args.max_asks, limit=args.limit, on_outcome=print_line
+    )
     good = {"passed", "retry", "drained"}
     return 0 if all(o.status in good for o in outcomes) else 1
 

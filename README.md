@@ -96,7 +96,7 @@ Run it against a server, in the project's repository:
 python -m marcus_software.verifier --url http://127.0.0.1:4298/mcp --project-id <project> --repo <project folder>
 ```
 
-It prints one JSON line per card and stops when the board drains.
+It prints one JSON line per card as it works the card, and stops when the board drains.
 
 Worked example, from the zero-spend live check against kernel develop `656f49e5`: a builder closed `implement` card X with commit `d3d2d23a`; asked again, it was offered nothing; the verifier claimed `verify` card Y, ran one command at `d3d2d23a` (exit 0, 0.036 s), and closed Y passed against the kernel's baseline `08466aee`; the card waiting on Y was then claimable.
 With a builder whose parser was always wrong (kernel develop, the step 32 live check), the verifier sent X back three times, each time with X and Y back on the board and the card behind Y unclaimable, and declined Y on the fourth failure; with a parser wrong once and then fixed, Y was rejected, then passed, and the card behind it became claimable.

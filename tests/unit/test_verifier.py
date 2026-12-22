@@ -9,6 +9,7 @@ ran. Git, the commands and the board are all stand-ins here.
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import patch
 
 import pytest
 
@@ -404,6 +405,44 @@ class TestVerifier:
         outcomes = Verifier(agent, tmp_path, check=_passing).run()
 
         assert [o.status for o in outcomes] == ["passed", "passed", "drained"]
+
+    def test_each_outcome_is_handed_on_as_it_happens(self, tmp_path: Path) -> None:
+        """A run's log shows each card when it is worked, not when the board drains.
+
+        A zero-spend live check of the kernel's launcher (marcus#967) saw
+        ``logs/verifier.log`` stay empty for the whole run, because the
+        command line printed every outcome only at the end.
+        """
+        agent = FakeAgent([ASSIGNED, {"status": "drained", "reply": {}}])
+        seen: List[str] = []
+
+        def on_outcome(outcome: Any) -> None:
+            seen.append(f"{outcome.status} after {len(agent.reports)} report(s)")
+
+        Verifier(agent, tmp_path, check=_passing).run(on_outcome=on_outcome)
+
+        assert seen == ["passed after 1 report(s)", "drained after 1 report(s)"]
+
+
+def test_the_command_line_prints_each_outcome_as_it_happens(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``main`` prints a card's line as soon as the run hands it over."""
+    printed: List[str] = []
+
+    def fake_run(self: Any, **kwargs: Any) -> List[Any]:
+        first = verifier.Outcome("passed", "y")
+        kwargs["on_outcome"](first)
+        printed.append(capsys.readouterr().out)
+        return [first]
+
+    with (
+        patch("marcus_software.kernel.open_agent", return_value=object()),
+        patch.object(verifier.Verifier, "run", fake_run),
+    ):
+        verifier.main(["--url", "u", "--project-id", "p", "--repo", str(tmp_path)])
+
+    assert '"status": "passed"' in printed[0] and capsys.readouterr().out == ""
 
 
 def test_the_verifier_registers_as_a_verifier() -> None:
