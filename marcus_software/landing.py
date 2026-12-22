@@ -220,7 +220,7 @@ class GitLanding:
         if self._is_ancestor(commit, main):
             return Landing("already_landed", main), "", []
         base = self._git("merge-base", main, commit).strip()
-        ranges = self._rejected(card, commit) + [(baseline or base, commit)]
+        ranges = self._rejected(card, commit, main) + [(baseline or base, commit)]
         paths = self._footprint(ranges, main)
         ours, theirs = self._tree(main), self._tree(commit)
         if not paths:
@@ -474,8 +474,28 @@ class GitLanding:
             return
         self._run(["update-ref", f"{self._rejected_ref(card)}/{commit}", baseline])
 
-    def _rejected(self, card: str, commit: str) -> List[Tuple[str, str]]:
-        """Return the rejected attempts ``commit`` was built on, as ranges."""
+    def _rejected(self, card: str, commit: str, main: str) -> List[Tuple[str, str]]:
+        """
+        Return the attempts ``commit`` was built on that never reached ``main``.
+
+        An attempt the kernel merged before its check rejected it is already
+        there, and counting it again would make its own fix a conflict
+        (Codex P2 on #9).
+
+        Parameters
+        ----------
+        card : str
+            The builder's card.
+        commit : str
+            The checked commit.
+        main : str
+            The commit ``main`` is at.
+
+        Returns
+        -------
+        List[Tuple[str, str]]
+            The attempts, as (start, commit).
+        """
         listing = self._git(
             "for-each-ref",
             "--format=%(refname) %(objectname)",
@@ -485,7 +505,11 @@ class GitLanding:
         for line in listing.splitlines():
             ref, start = line.split(" ")
             rejected = ref.rsplit("/", 1)[1]
-            if rejected != commit and self._is_ancestor(rejected, commit):
+            if (
+                rejected != commit
+                and self._is_ancestor(rejected, commit)
+                and not self._recorded(card, rejected, main)
+            ):
                 ranges.append((start, rejected))
         return ranges
 

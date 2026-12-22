@@ -443,6 +443,21 @@ class TestRejectedAttempts:
             "fixed",
         )
 
+    def test_a_rejected_attempt_the_kernel_landed_is_not_counted_again(
+        self, project: Project
+    ) -> None:
+        """Its files are on main, so only the fix is left to land (Codex P2)."""
+        a = project.builder("a")
+        first = project.work(a, {"model.py": "broken\n"})
+        project.kernel_lands("x", project.start, first, {"model.py": "broken\n"})
+        landing = _landing(project)
+        landing.remember_rejected("x", project.start, first)
+        second = project.work(a, {"model.py": "fixed\n"})
+
+        landed = landing.land("x", first, second)
+
+        assert (landed.status, project.on_main("model.py")) == ("landed", "fixed")
+
     def test_another_card_worked_between_the_attempts_stays_out(
         self, project: Project
     ) -> None:
