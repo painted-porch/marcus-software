@@ -513,6 +513,81 @@ class TestRejectedAttempts:
         )
 
 
+class TestASessionThatStartedAfreshFromMain:
+    """The launcher starts each card on main's files (marcus#969).
+
+    It adds a commit whose parents are the branch's tip and ``main`` and whose
+    files are ``main``'s, so a rejected attempt is in the history of the same
+    builder's next one but not in its files.
+    """
+
+    def _rejected_then_fresh(self, project: Project) -> Tuple[Path, GitLanding, str]:
+        """A builder's rejected attempt, then a fresh start; returns its baseline."""
+        a = project.builder("a")
+        first = project.work(a, {"README.md": "broken\n", "extra.py": "attempt\n"})
+        landing = _landing(project)
+        landing.remember_rejected("x", project.start, first)
+        self._fresh(project, a)
+        return a, landing, project.git(a, "rev-parse", "HEAD")
+
+    def _fresh(self, project: Project, where: Path) -> None:
+        tip = project.git(
+            where, "commit-tree", "main^{tree}", "-p", "HEAD", "-p", "main", "-m", "m"
+        )
+        project.git(where, "reset", "-q", "--hard", tip)
+
+    def test_only_the_fix_lands_when_the_attempt_was_not_brought_back(
+        self, project: Project
+    ) -> None:
+        """The attempt's other files are not the builder's work any more."""
+        a, landing, baseline = self._rejected_then_fresh(project)
+        fix = project.work(a, {"app.py": "fixed\n"})
+
+        result = landing.land("x", baseline, fix)
+
+        assert (
+            result.status,
+            project.on_main("app.py"),
+            project.on_main("extra.py"),
+            project.on_main("README.md"),
+        ) == ("landed", "fixed", None, "start")
+
+    def test_the_attempt_lands_with_the_fix_when_it_was_brought_back(
+        self, project: Project
+    ) -> None:
+        """A builder that cherry-picks its attempt and repairs it lands both."""
+        a, landing, baseline = self._rejected_then_fresh(project)
+        project.git(a, "cherry-pick", "marcus/a^1")
+        fix = project.work(a, {"README.md": "fixed\n"})
+
+        result = landing.land("x", baseline, fix)
+
+        assert (
+            result.status,
+            project.on_main("extra.py"),
+            project.on_main("README.md"),
+        ) == ("landed", "attempt", "fixed")
+
+    def test_another_sessions_files_of_the_same_names_are_left_alone(
+        self, project: Project
+    ) -> None:
+        """main moves after the fresh start; the old attempt decides nothing there."""
+        a, landing, baseline = self._rejected_then_fresh(project)
+        project.work(
+            project.repo, {"extra.py": "another's\n", "README.md": "another's\n"}
+        )
+        fix = project.work(a, {"app.py": "fixed\n"})
+
+        result = landing.land("x", baseline, fix)
+
+        assert (
+            result.status,
+            project.on_main("app.py"),
+            project.on_main("extra.py"),
+            project.on_main("README.md"),
+        ) == ("landed", "fixed", "another's", "another's")
+
+
 class TestTheProjectFolder:
     """The folder ``main`` is checked out in is other programs' too."""
 
