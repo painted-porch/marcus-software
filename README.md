@@ -92,7 +92,7 @@ It registers with the role `verifier`; a project should offer its other cards on
 
 Run it against a server, in the project's repository:
 
-```
+```bash
 python -m marcus_software.verifier --url http://127.0.0.1:4298/mcp --project-id <project> --repo <project folder>
 ```
 
