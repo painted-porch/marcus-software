@@ -236,6 +236,7 @@ class GitLanding:
                 # The builder had taken all of main, so its files are newer.
                 self._stage({p: theirs.get(p) for p in paths}, index)
             else:
+                base = self._common(ranges, base)
                 conflict = self._merge(base, commit, paths, index)
                 if conflict is None:
                     conflict = self._delete(ranges, base, ours, theirs, paths, index)
@@ -256,6 +257,34 @@ class GitLanding:
         )
         return None, new.strip(), changed
 
+    def _common(self, ranges: Sequence[Tuple[str, str]], base: str) -> str:
+        """
+        Return the commit the card's changes are measured from in a merge.
+
+        That is where the card's first attempt started, so an earlier card's
+        change is not merged again as if it were this one's: that card's
+        files are on ``main`` as a landing commit the branch knows nothing
+        of. When the builder took ``main`` in after it started, the two last
+        agreed there instead, at ``base``.
+
+        Parameters
+        ----------
+        ranges : Sequence[Tuple[str, str]]
+            The attempts, as (start, commit).
+        base : str
+            The last commit ``main`` and the work have in common.
+
+        Returns
+        -------
+        str
+            The commit to merge against.
+        """
+        first = ranges[0][0]
+        for start, _ in ranges[1:]:
+            if self._is_ancestor(start, first):
+                first = start
+        return first if self._is_ancestor(base, first) else base
+
     def _merge(
         self, base: str, commit: str, paths: Sequence[str], index: Dict[str, str]
     ) -> Optional[str]:
@@ -265,7 +294,7 @@ class GitLanding:
         Parameters
         ----------
         base : str
-            The commit ``main`` and the work last had in common.
+            The commit the card's changes are measured from.
         commit : str
             The checked commit.
         paths : Sequence[str]
@@ -312,7 +341,7 @@ class GitLanding:
         ranges : Sequence[Tuple[str, str]]
             The card's attempts, as (start, commit).
         base : str
-            The merge's common ancestor.
+            The commit the merge was measured from.
         ours : Tree
             ``main``'s files.
         theirs : Tree
@@ -520,7 +549,8 @@ class GitLanding:
 
         An install run in the project folder leaves such files (marcus#651).
         The kernel's merge discards them; these are kept, under the
-        repository's git folder, and the landing says where.
+        repository's git folder, and the landing says where: ``folder/`` has
+        each file as it stood, ``staged/`` any version staged for a commit.
 
         Parameters
         ----------
@@ -546,10 +576,22 @@ class GitLanding:
             )
             if not status.stdout.strip():
                 continue
+            # A file can be staged as one thing and edited into another, and
+            # the reset below forgets the staged one, so both are kept.
+            staged = ["diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD"]
+            listed = self._run([*staged, "--", path], at=checkout)
+            for name in _names(listed.stdout.decode("utf-8", "surrogateescape")):
+                blob = self._run(["cat-file", "blob", f":{name}"], at=checkout)
+                if blob.returncode == 0:
+                    copy = keep / "staged" / name
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    copy.write_bytes(blob.stdout)
+                    moved = True
             here = checkout / path
             if here.is_symlink() or here.exists():
-                (keep / path).parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(here), str(keep / path))
+                kept = keep / "folder" / path
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(here), str(kept))
                 moved = True
             self._run(["reset", "-q", "HEAD", "--", path], at=checkout)
             self._run(["checkout", "-q", "HEAD", "--", path], at=checkout)

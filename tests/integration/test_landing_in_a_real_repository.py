@@ -210,8 +210,10 @@ class TestLanding:
         """As a pattern ``[id].tsx`` matches ``d.tsx``, which was refused."""
         a = project.builder("a")
         baseline = project.work(a, {"app/d.tsx": "refused\n"})
-        commit = project.work(a, {"app/[id].tsx": "page\n"})
         project.work(project.repo, {"other.txt": "main moved\n"})
+        project.git(a, "merge", "-q", "main", "-m", "take main")
+        commit = project.work(a, {"app/[id].tsx": "page\n"})
+        project.work(project.repo, {"other.txt": "main moved again\n"})
 
         _landing(project).land("x", baseline, commit)
 
@@ -278,19 +280,68 @@ class TestConcurrentWork:
 
 
 class TestFilesAnEarlierCardAdded:
-    """One builder's second card, on a branch that never took ``main`` back.
+    """One builder's second card, on files its first card added.
 
     The first card's file reached ``main`` as a landing commit, not as the
-    builder's own, so git's common ancestor is from before the file existed
-    and no patch can say that the second card removed it.
+    builder's own, so what git finds in common can be from before the file
+    existed.
     """
 
     def _second_card(self, project: Project) -> Tuple[Path, str, str]:
-        """The first card is on main; the second renamed its file."""
+        """The builder takes main mid-card, then renames its first card's file.
+
+        The first card lands only after that, so what main and the branch last
+        shared has no such file.
+        """
         a = project.builder("a")
         first = project.work(a, {"old.py": "same\n"})
+        project.work(project.repo, {"other.txt": "main moved\n"})
+        project.git(a, "merge", "-q", "main", "-m", "take main")
+        commit = project.work(a, {"old.py": None, "new.py": "same\n"})
         project.kernel_lands("first", project.start, first, {"old.py": "same\n"})
-        return a, first, project.work(a, {"old.py": None, "new.py": "same\n"})
+        return a, first, commit
+
+    def test_a_change_to_it_is_not_a_conflict(self, project: Project) -> None:
+        """Nobody else touched the file, so there is nothing to settle (Codex P2)."""
+        a = project.builder("a")
+        first = project.work(a, {"model.py": "v1\n"})
+        project.kernel_lands("first", project.start, first, {"model.py": "v1\n"})
+        second = project.work(a, {"model.py": "v2\n"})
+
+        landed = _landing(project).land("second", first, second)
+
+        assert (landed.status, project.on_main("model.py")) == ("landed", "v2")
+
+    def test_a_change_another_session_also_made_is_still_a_conflict(
+        self, project: Project
+    ) -> None:
+        """The same line, changed twice since the claim started."""
+        a = project.builder("a")
+        first = project.work(a, {"model.py": "v1\n"})
+        project.kernel_lands("first", project.start, first, {"model.py": "v1\n"})
+        second = project.work(a, {"model.py": "v2\n"})
+        project.work(project.repo, {"model.py": "theirs\n"})
+
+        landed = _landing(project).land("second", first, second)
+
+        assert (landed.status, project.on_main("model.py")) == ("conflict", "theirs")
+
+    def test_main_taken_mid_card_is_not_merged_twice(self, project: Project) -> None:
+        """The builder built on main's new line; main then moved elsewhere."""
+        project.write(project.repo, {"shared.py": "one\ntwo\nthree\n"})
+        baseline = project.commit(project.repo, "shared")
+        a = project.builder("a")
+        project.work(project.repo, {"shared.py": "ONE\ntwo\nthree\n"})
+        project.git(a, "merge", "-q", "main", "-m", "take main")
+        commit = project.work(a, {"shared.py": "ONE\nTWO\nthree\n"})
+        project.work(project.repo, {"other.txt": "main moved\n"})
+
+        landed = _landing(project).land("x", baseline, commit)
+
+        assert (landed.status, project.on_main("shared.py")) == (
+            "landed",
+            "ONE\nTWO\nthree",
+        )
 
     def test_a_rename_of_it_removes_the_old_name(self, project: Project) -> None:
         """Main must not keep both."""
@@ -467,6 +518,25 @@ class TestTheProjectFolder:
             project.clean,
             kept,
         ) == ("landed", "v2", True, {"lock.json": "local\n", "report.txt": "stray\n"})
+
+    def test_a_staged_version_is_kept_beside_the_edited_one(
+        self, project: Project
+    ) -> None:
+        """One file, two uncommitted versions: neither is lost (Codex P1)."""
+        project.write(project.repo, {"model.py": "v1\n"})
+        base = project.commit(project.repo, "model")
+        commit = project.work(project.builder("a"), {"model.py": "v2\n"})
+        project.write(project.repo, {"model.py": "staged\n"})
+        project.git(project.repo, "add", "model.py")
+        project.write(project.repo, {"model.py": "edited\n"})
+
+        landed = _landing(project).land("x", base, commit)
+
+        assert (
+            landed.status,
+            sorted(p.read_text() for p in _files(landed.set_aside)),
+            project.clean,
+        ) == ("landed", ["edited\n", "staged\n"], True)
 
     def test_unrelated_uncommitted_files_are_untouched(self, project: Project) -> None:
         """Only the card's own paths matter."""
