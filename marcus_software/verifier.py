@@ -204,7 +204,7 @@ def plan_for(task: Dict[str, Any]) -> Plan:
     ------
     PlanError
         When the commands, or the commit to check, are missing or malformed,
-        or the card carries more than one baseline.
+        or the card carries more than one baseline and names no card.
     """
     inputs = task.get("inputs") or {}
     commands = inputs.get(COMMANDS_KEY)
@@ -229,12 +229,20 @@ def plan_for(task: Dict[str, Any]) -> Plan:
         for key, value in inputs.items()
         if key.startswith(BASELINE_PREFIX) and isinstance(value, str) and value
     }
-    if len(baselines) > 1:
+    named = named_card_of(task)
+    if named is not None:
+        # The kernel's handoff is cumulative: on a chain (B after A), B's
+        # inputs hold A's baseline and B's close hands them on, so B's check
+        # carries both. The card names the card it checks; only that card's
+        # baseline counts, and no other card's stands in for it.
+        baseline = baselines.get(BASELINE_PREFIX + named)
+    elif len(baselines) > 1:
         raise PlanError(
             f"the card carries {len(baselines)} baselines "
-            f"({', '.join(sorted(baselines))}); a verify card checks one implement card"
+            f"({', '.join(sorted(baselines))}) and names no card it checks"
         )
-    baseline = next(iter(baselines.values()), None)
+    else:
+        baseline = next(iter(baselines.values()), None)
     for name, ref in (("commit", commit.strip()), ("baseline", baseline)):
         if ref is not None and (ref.startswith("-") or any(ch.isspace() for ch in ref)):
             # The builder writes the commit; git would read a leading '-' as
@@ -475,6 +483,36 @@ def check_work(
     return Verdict(not failed, commit, plan.baseline, tuple(checks), failed)
 
 
+def named_card_of(task: Dict[str, Any]) -> Optional[str]:
+    """
+    Return the card a check card names, as setup wrote it.
+
+    The key is chosen by the card's type, never by which key is present: the
+    kernel's handoff is cumulative, so a verify card's ``implement_card``
+    rides down through the integration card to its verify-product card.
+
+    Parameters
+    ----------
+    task : Dict[str, Any]
+        The check card, with its ``task_type`` and ``inputs``.
+
+    Returns
+    -------
+    Optional[str]
+        ``integration_card`` on a verify-product card, ``implement_card`` on
+        any other; None when setup did not write it.
+    """
+    key = (
+        INTEGRATION_KEY
+        if task.get("task_type") == VERIFY_PRODUCT_TYPE
+        else IMPLEMENT_KEY
+    )
+    named = (task.get("inputs") or {}).get(key)
+    if isinstance(named, str) and named.strip():
+        return named.strip()
+    return None
+
+
 def implement_card_of(task: Dict[str, Any]) -> Optional[str]:
     """
     Return the id of the implement card a verify card checks, when it says.
@@ -493,10 +531,9 @@ def implement_card_of(task: Dict[str, Any]) -> Optional[str]:
         context names no other card, so nothing else can say.
     """
     inputs = task.get("inputs") or {}
-    for key in (IMPLEMENT_KEY, INTEGRATION_KEY):
-        named = inputs.get(key)
-        if isinstance(named, str) and named.strip():
-            return named.strip()
+    named = named_card_of(task)
+    if named is not None:
+        return named
     from_baselines = [
         key[len(BASELINE_PREFIX) :] for key in inputs if key.startswith(BASELINE_PREFIX)
     ]

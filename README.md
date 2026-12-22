@@ -63,7 +63,11 @@ It reads what to check from the `verify` card's `inputs`:
 | `verification_commands` | whoever set up the board | the commands to run, in order; never the builder's choice |
 | `commit`, or `branch` | the builder, through the kernel's handoff of its evidence | the work to check |
 | `baseline_commit.<implement card>` | the kernel, from contract 2.8.0 | the commit the builder's claim started from |
-| `implement_card` | whoever set up the board | the id of the `implement` card it checks, so failed work can be sent back; without it, the card named by the one baseline key |
+| `implement_card` (on a `verify-product` card, `integration_card`) | whoever set up the board | the id of the card it checks, so failed work can be sent back and that card's baseline is the one used; without it, the card named by the one baseline key |
+
+The kernel's handoff is cumulative: a closing card's own inputs ride on to the cards after it.
+So on a chain (B after A), B's check carries A's baseline as well as B's, and a product check carries the `implement_card` of the verify card before its integration card.
+The verifier therefore reads the name its card's type says (`implement_card` on a `verify` card, `integration_card` on a `verify-product` card) and uses only that card's baseline; a card with two baselines and no name is declined.
 
 The kernel's handoff never overwrites a key the `verify` card already holds, so a builder cannot replace the commands that check its work.
 That holds only when the board's setup writes `verification_commands` on the `verify` card: if setup leaves them out, a builder's evidence carrying that key would fill it in through the handoff. The decomposer that sets up software boards ([#966](https://github.com/painted-porch/marcus/issues/966)) must always write them.
