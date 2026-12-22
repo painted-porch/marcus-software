@@ -145,3 +145,16 @@ def test_output_that_is_not_text_is_kept_not_fatal(tmp_path: Path) -> None:
         True,
         True,
     )
+
+
+def test_with_no_command_a_card_with_no_work_still_fails(
+    repo: Tuple[Path, str, str],
+) -> None:
+    """The light check can fail: there must be a commit since the claim (#969)."""
+    root, baseline, head = repo
+
+    worked = check_work(root, Plan("y", head, baseline, ()))
+    idle = check_work(root, Plan("y", baseline, baseline, ()))
+    missing = check_work(root, Plan("y", "no-such-commit", baseline, ()))
+
+    assert (worked.passed, idle.passed, missing.passed) == (True, False, False)
