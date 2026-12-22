@@ -26,7 +26,7 @@ It holds the frame the moved code has to fit (one module that talks to the kerne
 | The door's own tests, with a scripted stand-in | `tests/unit/test_kernel.py` |
 | The door against a real kernel server, model off | `tests/integration/test_door_against_a_real_kernel.py` |
 | The reader of a Claude Code session log, and the parsers it uses | `marcus_software/transcript_reader.py`, `marcus_software/worker_intent.py` |
-| The verifier, which claims "verify" cards, passes good work and sends failed work back | `marcus_software/verifier.py` |
+| The verifier, which claims "verify" and "verify-product" cards, passes good work and sends failed work back | `marcus_software/verifier.py` |
 
 What arrives, in the order the kernel's plan gives it:
 
@@ -71,6 +71,11 @@ The verifier checks the builder's commit out in a fresh, detached git worktree, 
 With a baseline, it first refuses a commit equal to the baseline (no work) or one that does not descend from it.
 When every command exits 0 it closes the card with `{"verdict": "passed", "checks": [...], "commit": ..., "baseline": ...}`; each check records the command, its exit code, its time and the end of its output.
 It makes no model calls.
+
+It takes `verify-product` cards the same way ([#967](https://github.com/painted-porch/marcus/issues/967)).
+The kernel's `verification_cards` option (contract 2.10.0) writes one after each `integration` card, naming that card in `integration_card` instead of `implement_card`, and declares that its close must carry `verdict` and `probes`.
+The verifier runs the card's commands at the integration card's commit, closes it with the same evidence plus `probes`, a copy of `checks`, and sends failed work back to the integration card.
+Without this, nothing on a board made with the option takes the product check, and the README card behind it never opens.
 
 When a check fails, the verifier sends the work back while it still holds its own card ([#965](https://github.com/painted-porch/marcus/issues/965)).
 The order matters: closing a card releases its holder, and the kernel refuses a redo from an agent holding nothing.

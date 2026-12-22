@@ -48,6 +48,12 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tupl
 
 #: The card type this agent checks.
 VERIFY_TYPE = "verify"
+#: The product check that follows an integration card (marcus#967); it is
+#: worked the same way, at the integration card's commit, and its close
+#: reports its runs as ``probes``, the field that type requires.
+VERIFY_PRODUCT_TYPE = "verify-product"
+#: Every card type this agent checks.
+CHECK_TYPES: Tuple[str, ...] = (VERIFY_TYPE, VERIFY_PRODUCT_TYPE)
 #: The role and skills it registers with (contract 2.7.0 offers by role).
 ROLE = "verifier"
 SKILLS: Tuple[str, ...] = ("verify",)
@@ -62,6 +68,8 @@ OUTPUT_TAIL = 2000
 #: The verify card's input that names the implement card it checks, written
 #: at setup; the kernel's baseline key names it too, from contract 2.8.0.
 IMPLEMENT_KEY = "implement_card"
+#: The verify-product card's input that names the integration card it checks.
+INTEGRATION_KEY = "integration_card"
 #: The defect kind a failed check reports with the redo.
 DEFECT_TYPE = "implementation_gap"
 #: The kernel's refusal of a redo past its bound (three redos per card).
@@ -479,14 +487,16 @@ def implement_card_of(task: Dict[str, Any]) -> Optional[str]:
     Returns
     -------
     Optional[str]
-        ``implement_card`` from its inputs, written at setup; else the card
+        ``implement_card`` (or, on a verify-product card, ``integration_card``)
+        from its inputs, written at setup; else the card
         named by its one kernel baseline key; else None. A verifier card's
         context names no other card, so nothing else can say.
     """
     inputs = task.get("inputs") or {}
-    named = inputs.get(IMPLEMENT_KEY)
-    if isinstance(named, str) and named.strip():
-        return named.strip()
+    for key in (IMPLEMENT_KEY, INTEGRATION_KEY):
+        named = inputs.get(key)
+        if isinstance(named, str) and named.strip():
+            return named.strip()
     from_baselines = [
         key[len(BASELINE_PREFIX) :] for key in inputs if key.startswith(BASELINE_PREFIX)
     ]
@@ -596,7 +606,7 @@ class Verifier:
             return Outcome(str(status), detail=pulled.get("reply"))
         task = pulled.get("task") or {}
         card_id = task.get("id")
-        if task.get("task_type") != VERIFY_TYPE:
+        if task.get("task_type") not in CHECK_TYPES:
             # No tool in the kernel contract lets an agent hand a card back;
             # leaving it untouched lets its claim lapse to the board. A
             # project keeps such cards from a verifier with offered_to_roles.
@@ -617,10 +627,13 @@ class Verifier:
         verdict = self.check(self.repo, plan)
         if not verdict.passed:
             return self._send_back(task, card_id, list(verdict.reasons), verdict)
+        evidence = verdict.to_evidence()
+        if task.get("task_type") == VERIFY_PRODUCT_TYPE:
+            evidence["probes"] = evidence["checks"]
         reply = self.agent.report(
             "completed",
             f"Passed {len(verdict.checks)} checks at {verdict.commit}.",
-            evidence=verdict.to_evidence(),
+            evidence=evidence,
         )
         if reply.get("success") is False:
             return Outcome("error", card_id, reply)

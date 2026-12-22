@@ -570,3 +570,58 @@ class TestRejection:
         outcomes = Verifier(agent, tmp_path, check=check).run()
 
         assert [o.status for o in outcomes] == ["rejected", "passed", "drained"]
+
+
+def _product_task(**inputs: Any) -> Dict[str, Any]:
+    """A verify-product card as a pull offers it (marcus#967)."""
+    return {
+        "id": "vp",
+        "name": "Verify: Integrate the CLI",
+        "task_type": "verify-product",
+        "inputs": inputs,
+    }
+
+
+PRODUCT = {
+    "status": "assigned",
+    "task": _product_task(
+        verification_commands=["python -m app --smoke"],
+        commit=HEAD,
+        integration_card="i",
+    ),
+}
+
+
+class TestVerifyProduct:
+    """The verifier also takes verify-product cards (marcus#967)."""
+
+    def test_a_verify_product_card_is_checked_and_closed(self, tmp_path: Path) -> None:
+        """The product check closes with the verdict and its runs as probes."""
+        agent = FakeAgent([PRODUCT])
+
+        outcome = Verifier(agent, tmp_path, check=_passing).verify_one()
+
+        evidence = agent.reports[0]["evidence"]
+        assert (outcome.status, evidence["verdict"], len(evidence["probes"])) == (
+            "passed",
+            "passed",
+            1,
+        )
+
+    def test_a_failed_product_check_sends_the_integration_card_back(
+        self, tmp_path: Path
+    ) -> None:
+        """The card named by ``integration_card`` is the one redone."""
+        agent = FakeAgent([PRODUCT])
+
+        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        assert (outcome.status, agent.calls[1][1]["task_id"]) == ("rejected", "i")
+
+    def test_a_verify_cards_close_carries_no_probes(self, tmp_path: Path) -> None:
+        """Only the product check reports probes; a verify card reports checks."""
+        agent = FakeAgent([ASSIGNED])
+
+        Verifier(agent, tmp_path, check=_passing).verify_one()
+
+        assert "probes" not in agent.reports[0]["evidence"]

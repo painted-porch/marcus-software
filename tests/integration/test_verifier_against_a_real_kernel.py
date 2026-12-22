@@ -187,3 +187,74 @@ def test_the_verifier_sends_failing_work_back(
         (shipper.pull(max_asks=1).get("task") or {}).get("id"),
         kernel_server.model_calls_in_log(running_kernel.log_path),
     ) == ("rejected", "fail-x", None, 0)
+
+
+def test_the_verifier_passes_an_integration_cards_product_check(
+    running_kernel: kernel_server.ServerUnderTest, tmp_path: Path
+) -> None:
+    """A verify-product card closes with its runs as probes (marcus#967).
+
+    Declared as the kernel's verification_cards option declares it: the
+    product check verifies the integration type and must carry a verdict and
+    probes.
+    """
+    repo, _ = _make_repo(tmp_path)
+    made = open_board(running_kernel.url).call(
+        "create_project",
+        {
+            "project_name": "product",
+            "description": "The verifier on a real kernel (product check).",
+            "options": {
+                "mode": "new_project",
+                "provider": "sqlite",
+                "project_root": str(repo),
+                "tasks": [
+                    {
+                        "id": "product-i",
+                        "name": "Integrate the parser",
+                        "task_type": "integration",
+                    },
+                    {
+                        "id": "product-vp",
+                        "name": "Verify: Integrate the parser",
+                        "task_type": "verify-product",
+                        "depends_on": ["product-i"],
+                        "inputs": {
+                            "verification_commands": [CHECK],
+                            "integration_card": "product-i",
+                        },
+                    },
+                ],
+                "task_type_registrations": {
+                    "integration": {
+                        "evidence_schema": {"type": "object", "required": ["commit"]}
+                    },
+                    "verify-product": {
+                        "verifies_task_type": "integration",
+                        "requires_source_tree": False,
+                        "evidence_schema": {
+                            "type": "object",
+                            "required": ["verdict", "probes"],
+                        },
+                    },
+                },
+            },
+        },
+    )
+    project = str(made["project_id"])
+    # Agent ids are global on one server, and an earlier test's builder may
+    # still hold a card, so this test's agents have names of their own.
+    builder = _agent(running_kernel.url, "product-builder", project)
+    _build(builder, repo)
+    verifier_agent = _agent(running_kernel.url, "product-verifier", project, role=ROLE)
+
+    outcome = Verifier(verifier_agent, repo).verify_one(max_asks=1)
+
+    detail = outcome.to_json()["detail"]
+    evidence: Dict[str, Any] = detail if isinstance(detail, dict) else {}
+    assert (outcome.status, outcome.card_id, evidence.get("verdict"), detail) == (
+        "passed",
+        "product-vp",
+        "passed",
+        evidence,
+    )
