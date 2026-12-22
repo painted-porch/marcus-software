@@ -91,6 +91,67 @@ class TestPlanFor:
         with pytest.raises(PlanError, match="baseline"):
             plan_for(task)
 
+    def test_the_named_cards_baseline_is_used_when_upstream_ones_ride_along(
+        self,
+    ) -> None:
+        """The kernel's handoff carries upstream baselines down a chain.
+
+        B after A: B's inputs hold A's baseline, and B's close hands its
+        inputs on, so B's verify card carries both. The card names B, so B's
+        baseline is the one that counts.
+        """
+        task = _verify_task(
+            verification_commands=["pytest"],
+            commit=HEAD,
+            implement_card="x",
+            **{"baseline_commit.x": BASE, "baseline_commit.w": "d" * 40},
+        )
+
+        assert plan_for(task).baseline == BASE
+
+    def test_a_product_check_uses_its_integration_cards_baseline(self) -> None:
+        """A verify-product card names its card as ``integration_card``.
+
+        The upstream verify card's ``implement_card`` rides down to it through
+        the integration card's handoff, as a live check showed; the type says
+        which name is the card's own.
+        """
+        task = {
+            **_verify_task(
+                verification_commands=["pytest"],
+                commit=HEAD,
+                integration_card="i",
+                implement_card="x",
+                **{"baseline_commit.i": BASE, "baseline_commit.x": "d" * 40},
+            ),
+            "task_type": "verify-product",
+        }
+
+        assert plan_for(task).baseline == BASE
+
+    def test_a_verify_card_ignores_an_integration_card_name(self) -> None:
+        """A verify card's own name is ``implement_card``, whatever else rides along."""
+        task = _verify_task(
+            verification_commands=["pytest"],
+            commit=HEAD,
+            implement_card="x",
+            integration_card="i",
+            **{"baseline_commit.x": BASE, "baseline_commit.i": "d" * 40},
+        )
+
+        assert plan_for(task).baseline == BASE
+
+    def test_no_baseline_for_the_named_card_gives_none(self) -> None:
+        """Another card's baseline is never used in place of the named one's."""
+        task = _verify_task(
+            verification_commands=["pytest"],
+            commit=HEAD,
+            implement_card="x",
+            **{"baseline_commit.w": "d" * 40},
+        )
+
+        assert plan_for(task).baseline is None
+
 
 class FakeGit:
     """Answers the git questions ``check_work`` asks, from fixed facts."""
@@ -570,3 +631,77 @@ class TestRejection:
         outcomes = Verifier(agent, tmp_path, check=check).run()
 
         assert [o.status for o in outcomes] == ["rejected", "passed", "drained"]
+
+
+def _product_task(**inputs: Any) -> Dict[str, Any]:
+    """A verify-product card as a pull offers it (marcus#967)."""
+    return {
+        "id": "vp",
+        "name": "Verify: Integrate the CLI",
+        "task_type": "verify-product",
+        "inputs": inputs,
+    }
+
+
+PRODUCT = {
+    "status": "assigned",
+    "task": _product_task(
+        verification_commands=["python -m app --smoke"],
+        commit=HEAD,
+        integration_card="i",
+    ),
+}
+
+
+class TestVerifyProduct:
+    """The verifier also takes verify-product cards (marcus#967)."""
+
+    def test_a_verify_product_card_is_checked_and_closed(self, tmp_path: Path) -> None:
+        """The product check closes with the verdict and its runs as probes."""
+        agent = FakeAgent([PRODUCT])
+
+        outcome = Verifier(agent, tmp_path, check=_passing).verify_one()
+
+        evidence = agent.reports[0]["evidence"]
+        assert (outcome.status, evidence["verdict"], len(evidence["probes"])) == (
+            "passed",
+            "passed",
+            1,
+        )
+
+    def test_a_failed_product_check_sends_the_integration_card_back(
+        self, tmp_path: Path
+    ) -> None:
+        """The card named by ``integration_card`` is the one redone."""
+        agent = FakeAgent([PRODUCT])
+
+        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        assert (outcome.status, agent.calls[1][1]["task_id"]) == ("rejected", "i")
+
+    def test_a_ridden_along_implement_card_is_not_sent_back(
+        self, tmp_path: Path
+    ) -> None:
+        """The upstream ``implement_card`` that reached the product check is not its card."""
+        product = {
+            "status": "assigned",
+            "task": _product_task(
+                verification_commands=["python -m app --smoke"],
+                commit=HEAD,
+                integration_card="i",
+                implement_card="x",
+            ),
+        }
+        agent = FakeAgent([product])
+
+        Verifier(agent, tmp_path, check=_failing).verify_one()
+
+        assert agent.calls[1][1]["task_id"] == "i"
+
+    def test_a_verify_cards_close_carries_no_probes(self, tmp_path: Path) -> None:
+        """Only the product check reports probes; a verify card reports checks."""
+        agent = FakeAgent([ASSIGNED])
+
+        Verifier(agent, tmp_path, check=_passing).verify_one()
+
+        assert "probes" not in agent.reports[0]["evidence"]

@@ -187,3 +187,131 @@ def test_the_verifier_sends_failing_work_back(
         (shipper.pull(max_asks=1).get("task") or {}).get("id"),
         kernel_server.model_calls_in_log(running_kernel.log_path),
     ) == ("rejected", "fail-x", None, 0)
+
+
+def _seed_product(url: str, name: str, repo: Path, product: str) -> str:
+    """X, its verify card, integration card I after both, and I's product check.
+
+    Declared as the kernel's verification_cards option declares the four
+    types. The kernel's handoff is cumulative, so the verify card's
+    ``implement_card`` rides down through I onto the product check.
+    """
+    made = open_board(url).call(
+        "create_project",
+        {
+            "project_name": name,
+            "description": f"The verifier on a real kernel ({name}).",
+            "options": {
+                "mode": "new_project",
+                "provider": "sqlite",
+                "project_root": str(repo),
+                "tasks": [
+                    {
+                        "id": f"{name}-x",
+                        "name": "Build the parser",
+                        "task_type": "implement",
+                    },
+                    {
+                        "id": f"{name}-vx",
+                        "name": "Verify: Build the parser",
+                        "task_type": "verify",
+                        "depends_on": [f"{name}-x"],
+                        "inputs": {
+                            "verification_commands": [CHECK],
+                            "implement_card": f"{name}-x",
+                        },
+                    },
+                    {
+                        "id": f"{name}-i",
+                        "name": "Integrate the parser",
+                        "task_type": "integration",
+                        "depends_on": [f"{name}-x", f"{name}-vx"],
+                    },
+                    {
+                        "id": f"{name}-vp",
+                        "name": "Verify: Integrate the parser",
+                        "task_type": "verify-product",
+                        "depends_on": [f"{name}-i"],
+                        "inputs": {
+                            "verification_commands": [product],
+                            "integration_card": f"{name}-i",
+                        },
+                    },
+                ],
+                "task_type_registrations": {
+                    "implement": {
+                        "evidence_schema": {"type": "object", "required": ["commit"]}
+                    },
+                    "verify": {
+                        "verifies_task_type": "implement",
+                        "evidence_schema": {
+                            "type": "object",
+                            "required": ["verdict", "checks"],
+                        },
+                    },
+                    "integration": {
+                        "evidence_schema": {"type": "object", "required": ["commit"]}
+                    },
+                    "verify-product": {
+                        "verifies_task_type": "integration",
+                        "requires_source_tree": False,
+                        "evidence_schema": {
+                            "type": "object",
+                            "required": ["verdict", "probes"],
+                        },
+                    },
+                },
+            },
+        },
+    )
+    return str(made["project_id"])
+
+
+def _to_the_product_check(url: str, name: str, repo: Path, product: str) -> Any:
+    """Build X, verify it, build I; return the verifier and the builder."""
+    project = _seed_product(url, name, repo, product)
+    # Agent ids are global on one server, and an earlier test's builder may
+    # still hold a card, so each test's agents have names of their own.
+    builder = _agent(url, f"{name}-builder", project)
+    _build(builder, repo)
+    verifier = Verifier(_agent(url, f"{name}-verifier", project, role=ROLE), repo)
+    assert verifier.verify_one(max_asks=1).status == "passed"
+    _build(builder, repo)
+    return verifier, builder
+
+
+def test_the_verifier_passes_an_integration_cards_product_check(
+    running_kernel: kernel_server.ServerUnderTest, tmp_path: Path
+) -> None:
+    """A verify-product card closes passed (marcus#967)."""
+    repo, _ = _make_repo(tmp_path)
+    verifier, _ = _to_the_product_check(running_kernel.url, "product", repo, CHECK)
+
+    outcome = verifier.verify_one(max_asks=1)
+
+    detail = outcome.to_json()["detail"]
+    evidence: Dict[str, Any] = detail if isinstance(detail, dict) else {}
+    assert (outcome.status, outcome.card_id, evidence.get("verdict"), detail) == (
+        "passed",
+        "product-vp",
+        "passed",
+        evidence,
+    )
+
+
+def test_a_failed_product_check_sends_the_integration_card_back(
+    running_kernel: kernel_server.ServerUnderTest, tmp_path: Path
+) -> None:
+    """The integration card is redone, not the implement card named upstream."""
+    repo, _ = _make_repo(tmp_path)
+    verifier, builder = _to_the_product_check(
+        running_kernel.url, "productfail", repo, "python -c 'raise SystemExit(3)'"
+    )
+
+    outcome = verifier.verify_one(max_asks=1)
+    rebuilt = builder.pull(max_asks=1)
+
+    assert (outcome.status, (rebuilt.get("task") or {}).get("id")) == (
+        "rejected",
+        "productfail-i",
+    )

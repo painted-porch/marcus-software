@@ -48,6 +48,12 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tupl
 
 #: The card type this agent checks.
 VERIFY_TYPE = "verify"
+#: The product check that follows an integration card (marcus#967); it is
+#: worked the same way, at the integration card's commit, and its close
+#: reports its runs as ``probes``, the field that type requires.
+VERIFY_PRODUCT_TYPE = "verify-product"
+#: Every card type this agent checks.
+CHECK_TYPES: Tuple[str, ...] = (VERIFY_TYPE, VERIFY_PRODUCT_TYPE)
 #: The role and skills it registers with (contract 2.7.0 offers by role).
 ROLE = "verifier"
 SKILLS: Tuple[str, ...] = ("verify",)
@@ -62,6 +68,8 @@ OUTPUT_TAIL = 2000
 #: The verify card's input that names the implement card it checks, written
 #: at setup; the kernel's baseline key names it too, from contract 2.8.0.
 IMPLEMENT_KEY = "implement_card"
+#: The verify-product card's input that names the integration card it checks.
+INTEGRATION_KEY = "integration_card"
 #: The defect kind a failed check reports with the redo.
 DEFECT_TYPE = "implementation_gap"
 #: The kernel's refusal of a redo past its bound (three redos per card).
@@ -196,7 +204,7 @@ def plan_for(task: Dict[str, Any]) -> Plan:
     ------
     PlanError
         When the commands, or the commit to check, are missing or malformed,
-        or the card carries more than one baseline.
+        or the card carries more than one baseline and names no card.
     """
     inputs = task.get("inputs") or {}
     commands = inputs.get(COMMANDS_KEY)
@@ -221,12 +229,20 @@ def plan_for(task: Dict[str, Any]) -> Plan:
         for key, value in inputs.items()
         if key.startswith(BASELINE_PREFIX) and isinstance(value, str) and value
     }
-    if len(baselines) > 1:
+    named = named_card_of(task)
+    if named is not None:
+        # The kernel's handoff is cumulative: on a chain (B after A), B's
+        # inputs hold A's baseline and B's close hands them on, so B's check
+        # carries both. The card names the card it checks; only that card's
+        # baseline counts, and no other card's stands in for it.
+        baseline = baselines.get(BASELINE_PREFIX + named)
+    elif len(baselines) > 1:
         raise PlanError(
             f"the card carries {len(baselines)} baselines "
-            f"({', '.join(sorted(baselines))}); a verify card checks one implement card"
+            f"({', '.join(sorted(baselines))}) and names no card it checks"
         )
-    baseline = next(iter(baselines.values()), None)
+    else:
+        baseline = next(iter(baselines.values()), None)
     for name, ref in (("commit", commit.strip()), ("baseline", baseline)):
         if ref is not None and (ref.startswith("-") or any(ch.isspace() for ch in ref)):
             # The builder writes the commit; git would read a leading '-' as
@@ -467,6 +483,36 @@ def check_work(
     return Verdict(not failed, commit, plan.baseline, tuple(checks), failed)
 
 
+def named_card_of(task: Dict[str, Any]) -> Optional[str]:
+    """
+    Return the card a check card names, as setup wrote it.
+
+    The key is chosen by the card's type, never by which key is present: the
+    kernel's handoff is cumulative, so a verify card's ``implement_card``
+    rides down through the integration card to its verify-product card.
+
+    Parameters
+    ----------
+    task : Dict[str, Any]
+        The check card, with its ``task_type`` and ``inputs``.
+
+    Returns
+    -------
+    Optional[str]
+        ``integration_card`` on a verify-product card, ``implement_card`` on
+        any other; None when setup did not write it.
+    """
+    key = (
+        INTEGRATION_KEY
+        if task.get("task_type") == VERIFY_PRODUCT_TYPE
+        else IMPLEMENT_KEY
+    )
+    named = (task.get("inputs") or {}).get(key)
+    if isinstance(named, str) and named.strip():
+        return named.strip()
+    return None
+
+
 def implement_card_of(task: Dict[str, Any]) -> Optional[str]:
     """
     Return the id of the implement card a verify card checks, when it says.
@@ -479,14 +525,15 @@ def implement_card_of(task: Dict[str, Any]) -> Optional[str]:
     Returns
     -------
     Optional[str]
-        ``implement_card`` from its inputs, written at setup; else the card
+        ``implement_card`` (or, on a verify-product card, ``integration_card``)
+        from its inputs, written at setup; else the card
         named by its one kernel baseline key; else None. A verifier card's
         context names no other card, so nothing else can say.
     """
     inputs = task.get("inputs") or {}
-    named = inputs.get(IMPLEMENT_KEY)
-    if isinstance(named, str) and named.strip():
-        return named.strip()
+    named = named_card_of(task)
+    if named is not None:
+        return named
     from_baselines = [
         key[len(BASELINE_PREFIX) :] for key in inputs if key.startswith(BASELINE_PREFIX)
     ]
@@ -596,7 +643,7 @@ class Verifier:
             return Outcome(str(status), detail=pulled.get("reply"))
         task = pulled.get("task") or {}
         card_id = task.get("id")
-        if task.get("task_type") != VERIFY_TYPE:
+        if task.get("task_type") not in CHECK_TYPES:
             # No tool in the kernel contract lets an agent hand a card back;
             # leaving it untouched lets its claim lapse to the board. A
             # project keeps such cards from a verifier with offered_to_roles.
@@ -617,10 +664,13 @@ class Verifier:
         verdict = self.check(self.repo, plan)
         if not verdict.passed:
             return self._send_back(task, card_id, list(verdict.reasons), verdict)
+        evidence = verdict.to_evidence()
+        if task.get("task_type") == VERIFY_PRODUCT_TYPE:
+            evidence["probes"] = evidence["checks"]
         reply = self.agent.report(
             "completed",
             f"Passed {len(verdict.checks)} checks at {verdict.commit}.",
-            evidence=verdict.to_evidence(),
+            evidence=evidence,
         )
         if reply.get("success") is False:
             return Outcome("error", card_id, reply)

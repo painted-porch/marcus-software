@@ -26,7 +26,7 @@ It holds the frame the moved code has to fit (one module that talks to the kerne
 | The door's own tests, with a scripted stand-in | `tests/unit/test_kernel.py` |
 | The door against a real kernel server, model off | `tests/integration/test_door_against_a_real_kernel.py` |
 | The reader of a Claude Code session log, and the parsers it uses | `marcus_software/transcript_reader.py`, `marcus_software/worker_intent.py` |
-| The verifier, which claims "verify" cards, passes good work and sends failed work back | `marcus_software/verifier.py` |
+| The verifier, which claims "verify" and "verify-product" cards, passes good work and sends failed work back | `marcus_software/verifier.py` |
 
 What arrives, in the order the kernel's plan gives it:
 
@@ -63,7 +63,11 @@ It reads what to check from the `verify` card's `inputs`:
 | `verification_commands` | whoever set up the board | the commands to run, in order; never the builder's choice |
 | `commit`, or `branch` | the builder, through the kernel's handoff of its evidence | the work to check |
 | `baseline_commit.<implement card>` | the kernel, from contract 2.8.0 | the commit the builder's claim started from |
-| `implement_card` | whoever set up the board | the id of the `implement` card it checks, so failed work can be sent back; without it, the card named by the one baseline key |
+| `implement_card` (on a `verify-product` card, `integration_card`) | whoever set up the board | the id of the card it checks, so failed work can be sent back and that card's baseline is the one used; without it, the card named by the one baseline key |
+
+The kernel's handoff is cumulative: a closing card's own inputs ride on to the cards after it.
+So on a chain (B after A), B's check carries A's baseline as well as B's, and a product check carries the `implement_card` of the verify card before its integration card.
+The verifier therefore reads the name its card's type says (`implement_card` on a `verify` card, `integration_card` on a `verify-product` card) and uses only that card's baseline; a card with two baselines and no name is declined.
 
 The kernel's handoff never overwrites a key the `verify` card already holds, so a builder cannot replace the commands that check its work.
 That holds only when the board's setup writes `verification_commands` on the `verify` card: if setup leaves them out, a builder's evidence carrying that key would fill it in through the handoff. The decomposer that sets up software boards ([#966](https://github.com/painted-porch/marcus/issues/966)) must always write them.
@@ -71,6 +75,11 @@ The verifier checks the builder's commit out in a fresh, detached git worktree, 
 With a baseline, it first refuses a commit equal to the baseline (no work) or one that does not descend from it.
 When every command exits 0 it closes the card with `{"verdict": "passed", "checks": [...], "commit": ..., "baseline": ...}`; each check records the command, its exit code, its time and the end of its output.
 It makes no model calls.
+
+It takes `verify-product` cards the same way ([#967](https://github.com/painted-porch/marcus/issues/967)).
+The kernel's `verification_cards` option (contract 2.10.0) writes one after each `integration` card, naming that card in `integration_card` instead of `implement_card`, and declares that its close must carry `verdict` and `probes`.
+The verifier runs the card's commands at the integration card's commit, closes it with the same evidence plus `probes`, a copy of `checks`, and sends failed work back to the integration card.
+Without this, nothing on a board made with the option takes the product check, and the README card behind it never opens.
 
 When a check fails, the verifier sends the work back while it still holds its own card ([#965](https://github.com/painted-porch/marcus/issues/965)).
 The order matters: closing a card releases its holder, and the kernel refuses a redo from an agent holding nothing.
@@ -83,7 +92,7 @@ It registers with the role `verifier`; a project should offer its other cards on
 
 Run it against a server, in the project's repository:
 
-```
+```bash
 python -m marcus_software.verifier --url http://127.0.0.1:4298/mcp --project-id <project> --repo <project folder>
 ```
 
