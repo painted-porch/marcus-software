@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from marcus_software import verifier
+from marcus_software.landing import Landing
 from marcus_software.verifier import (
     CheckResult,
     Plan,
@@ -342,6 +343,24 @@ class FakeAgent:
         return dict(self.replies.get(tool, {"success": True}))
 
 
+class FakeLander:
+    """Answers each landing with one result and records what it was asked."""
+
+    def __init__(self, landing: Landing = Landing("landed", "m" * 40, 2)) -> None:
+        self.landing = landing
+        self.landed: List[Tuple[str, Optional[str], str]] = []
+        self.rejected: List[Tuple[str, Optional[str], str]] = []
+
+    def land(self, card: str, baseline: Optional[str], commit: str) -> Landing:
+        self.landed.append((card, baseline, commit))
+        return self.landing
+
+    def remember_rejected(
+        self, card: str, baseline: Optional[str], commit: str
+    ) -> None:
+        self.rejected.append((card, baseline, commit))
+
+
 def _passing(repo: Path, plan: Plan) -> Verdict:
     return Verdict(
         True, plan.commit, plan.baseline, (CheckResult("pytest", 0, 0.1, ""),), ()
@@ -373,7 +392,9 @@ class TestVerifier:
         """The card closes as completed with the passing verdict as evidence."""
         agent = FakeAgent([ASSIGNED])
 
-        outcome = Verifier(agent, tmp_path, check=_passing).verify_one()
+        outcome = Verifier(
+            agent, tmp_path, check=_passing, lander=FakeLander()
+        ).verify_one()
 
         assert (
             outcome.status,
@@ -386,7 +407,9 @@ class TestVerifier:
         task = {"id": "x", "task_type": "implement", "inputs": {}}
         agent = FakeAgent([{"status": "assigned", "task": task}])
 
-        outcome = Verifier(agent, tmp_path, check=_passing).verify_one()
+        outcome = Verifier(
+            agent, tmp_path, check=_passing, lander=FakeLander()
+        ).verify_one()
 
         assert (outcome.status, agent.reports) == ("not_a_verify_card", [])
 
@@ -395,14 +418,17 @@ class TestVerifier:
         agent = FakeAgent([{"status": "drained", "reply": {}}])
 
         assert (
-            Verifier(agent, tmp_path, check=_passing).verify_one().status == "drained"
+            Verifier(agent, tmp_path, check=_passing, lander=FakeLander())
+            .verify_one()
+            .status
+            == "drained"
         )
 
     def test_run_stops_when_the_board_is_drained(self, tmp_path: Path) -> None:
         """Two cards passed, then the board drains: two outcomes and a stop."""
         agent = FakeAgent([ASSIGNED, ASSIGNED, {"status": "drained", "reply": {}}])
 
-        outcomes = Verifier(agent, tmp_path, check=_passing).run()
+        outcomes = Verifier(agent, tmp_path, check=_passing, lander=FakeLander()).run()
 
         assert [o.status for o in outcomes] == ["passed", "passed", "drained"]
 
@@ -419,7 +445,9 @@ class TestVerifier:
         def on_outcome(outcome: Any) -> None:
             seen.append(f"{outcome.status} after {len(agent.reports)} report(s)")
 
-        Verifier(agent, tmp_path, check=_passing).run(on_outcome=on_outcome)
+        Verifier(agent, tmp_path, check=_passing, lander=FakeLander()).run(
+            on_outcome=on_outcome
+        )
 
         assert seen == ["passed after 1 report(s)", "drained after 1 report(s)"]
 
@@ -437,7 +465,7 @@ def test_the_command_line_prints_each_outcome_as_it_happens(
         return [first]
 
     with (
-        patch("marcus_software.kernel.open_agent", return_value=object()),
+        patch("marcus_software.kernel.open_agent", return_value=FakeAgent([])),
         patch.object(verifier.Verifier, "run", fake_run),
     ):
         verifier.main(["--url", "u", "--project-id", "p", "--repo", str(tmp_path)])
@@ -502,7 +530,9 @@ class TestRejection:
         """Reasons logged, then X redone, all while Y is still held; Y never closes."""
         agent = FakeAgent([ASSIGNED])
 
-        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+        outcome = Verifier(
+            agent, tmp_path, check=_failing, lander=FakeLander()
+        ).verify_one()
 
         assert (outcome.status, _tools(agent)) == (
             "rejected",
@@ -515,7 +545,7 @@ class TestRejection:
         """A decision is recorded against the card the agent holds: Y."""
         agent = FakeAgent([ASSIGNED])
 
-        Verifier(agent, tmp_path, check=_failing).verify_one()
+        Verifier(agent, tmp_path, check=_failing, lander=FakeLander()).verify_one()
 
         logged = agent.calls[0][1]
         assert (logged["held"], "pytest exited 1" in logged["why"]) == (
@@ -529,7 +559,7 @@ class TestRejection:
         """X comes from the baseline key; the defect is the implementation's."""
         agent = FakeAgent([ASSIGNED])
 
-        Verifier(agent, tmp_path, check=_failing).verify_one()
+        Verifier(agent, tmp_path, check=_failing, lander=FakeLander()).verify_one()
 
         redo = agent.calls[1][1]
         assert (
@@ -548,7 +578,7 @@ class TestRejection:
         )
         agent = FakeAgent([{"status": "assigned", "task": task}])
 
-        Verifier(agent, tmp_path, check=_failing).verify_one()
+        Verifier(agent, tmp_path, check=_failing, lander=FakeLander()).verify_one()
 
         assert agent.calls[1][1]["task_id"] == "build-7"
 
@@ -556,7 +586,7 @@ class TestRejection:
         """The kernel released Y with the redo, so the agent forgets it."""
         agent = FakeAgent([ASSIGNED])
 
-        Verifier(agent, tmp_path, check=_failing).verify_one()
+        Verifier(agent, tmp_path, check=_failing, lander=FakeLander()).verify_one()
 
         assert (agent.task, agent.lease_epoch) == (None, None)
 
@@ -567,7 +597,9 @@ class TestRejection:
             replies={"request_task_redo": {"success": True, "task_id": "x"}},
         )
 
-        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+        outcome = Verifier(
+            agent, tmp_path, check=_failing, lander=FakeLander()
+        ).verify_one()
 
         assert (outcome.status, agent.task) == ("rejected", {"id": "y"})
 
@@ -584,7 +616,9 @@ class TestRejection:
             },
         )
 
-        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+        outcome = Verifier(
+            agent, tmp_path, check=_failing, lander=FakeLander()
+        ).verify_one()
 
         decline = agent.calls[-1]
         assert (outcome.status, decline[0], decline[1]["task_id"], agent.task) == (
@@ -607,7 +641,9 @@ class TestRejection:
             },
         )
 
-        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+        outcome = Verifier(
+            agent, tmp_path, check=_failing, lander=FakeLander()
+        ).verify_one()
 
         assert (
             outcome.status,
@@ -624,7 +660,9 @@ class TestRejection:
         task = _verify_task(verification_commands=["pytest"], commit=HEAD)
         agent = FakeAgent([{"status": "assigned", "task": task}])
 
-        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+        outcome = Verifier(
+            agent, tmp_path, check=_failing, lander=FakeLander()
+        ).verify_one()
 
         assert (outcome.status, "request_task_redo" in _tools(agent)) == (
             "cannot_send_back",
@@ -638,7 +676,9 @@ class TestRejection:
         )
         agent = FakeAgent([{"status": "assigned", "task": task}])
 
-        outcome = Verifier(agent, tmp_path, check=_passing).verify_one()
+        outcome = Verifier(
+            agent, tmp_path, check=_passing, lander=FakeLander()
+        ).verify_one()
 
         assert (outcome.status, agent.calls[1][1]["task_id"]) == ("rejected", "x")
 
@@ -647,7 +687,9 @@ class TestRejection:
         task = _verify_task(commit=HEAD, **{"baseline_commit.x": BASE})
         agent = FakeAgent([{"status": "assigned", "task": task}])
 
-        outcome = Verifier(agent, tmp_path, check=_passing).verify_one()
+        outcome = Verifier(
+            agent, tmp_path, check=_passing, lander=FakeLander()
+        ).verify_one()
 
         assert (
             outcome.status,
@@ -667,7 +709,7 @@ class TestRejection:
         def check(repo: Path, plan: Plan) -> Verdict:
             return next(verdicts)(repo, plan)
 
-        outcomes = Verifier(agent, tmp_path, check=check).run()
+        outcomes = Verifier(agent, tmp_path, check=check, lander=FakeLander()).run()
 
         assert [o.status for o in outcomes] == ["rejected", "passed", "drained"]
 
@@ -699,7 +741,9 @@ class TestVerifyProduct:
         """The product check closes with the verdict and its runs as probes."""
         agent = FakeAgent([PRODUCT])
 
-        outcome = Verifier(agent, tmp_path, check=_passing).verify_one()
+        outcome = Verifier(
+            agent, tmp_path, check=_passing, lander=FakeLander()
+        ).verify_one()
 
         evidence = agent.reports[0]["evidence"]
         assert (outcome.status, evidence["verdict"], len(evidence["probes"])) == (
@@ -714,7 +758,9 @@ class TestVerifyProduct:
         """The card named by ``integration_card`` is the one redone."""
         agent = FakeAgent([PRODUCT])
 
-        outcome = Verifier(agent, tmp_path, check=_failing).verify_one()
+        outcome = Verifier(
+            agent, tmp_path, check=_failing, lander=FakeLander()
+        ).verify_one()
 
         assert (outcome.status, agent.calls[1][1]["task_id"]) == ("rejected", "i")
 
@@ -733,7 +779,7 @@ class TestVerifyProduct:
         }
         agent = FakeAgent([product])
 
-        Verifier(agent, tmp_path, check=_failing).verify_one()
+        Verifier(agent, tmp_path, check=_failing, lander=FakeLander()).verify_one()
 
         assert agent.calls[1][1]["task_id"] == "i"
 
@@ -741,6 +787,89 @@ class TestVerifyProduct:
         """Only the product check reports probes; a verify card reports checks."""
         agent = FakeAgent([ASSIGNED])
 
-        Verifier(agent, tmp_path, check=_passing).verify_one()
+        Verifier(agent, tmp_path, check=_passing, lander=FakeLander()).verify_one()
 
         assert "probes" not in agent.reports[0]["evidence"]
+
+
+class TestLandingTheWork:
+    """A pass puts the work on ``main`` before the card closes (marcus#968)."""
+
+    def test_passing_work_is_landed_and_the_close_says_so(self, tmp_path: Path) -> None:
+        """The builder's card, its baseline and the commit that was checked."""
+        agent, lander = FakeAgent([ASSIGNED]), FakeLander()
+
+        outcome = Verifier(agent, tmp_path, _passing, lander).verify_one()
+
+        assert (
+            outcome.status,
+            lander.landed,
+            agent.reports[0]["evidence"]["landing"],
+        ) == (
+            "passed",
+            [("x", BASE, HEAD)],
+            {"status": "landed", "main": "m" * 40, "paths": 2},
+        )
+
+    def test_the_work_is_landed_before_the_card_is_closed(self, tmp_path: Path) -> None:
+        """The close opens the next card, which must find the work on main."""
+        agent, lander = FakeAgent([ASSIGNED]), FakeLander()
+        reports_at_landing: List[int] = []
+        land = lander.land
+
+        def noted(card: str, baseline: Optional[str], commit: str) -> Landing:
+            reports_at_landing.append(len(agent.reports))
+            return land(card, baseline, commit)
+
+        lander.land = noted  # type: ignore[method-assign]
+        Verifier(agent, tmp_path, _passing, lander).verify_one()
+
+        assert (reports_at_landing, len(agent.reports)) == ([0], 1)
+
+    def test_failed_work_is_not_landed_but_is_remembered(self, tmp_path: Path) -> None:
+        """The fix that follows must bring this attempt's files along."""
+        agent, lander = FakeAgent([ASSIGNED]), FakeLander()
+
+        Verifier(agent, tmp_path, _failing, lander).verify_one()
+
+        assert (lander.landed, lander.rejected) == ([], [("x", BASE, HEAD)])
+
+    def test_a_conflict_sends_the_work_back_and_says_what_to_do(
+        self, tmp_path: Path
+    ) -> None:
+        """Only a builder can settle it, so the card goes back with the reason."""
+        agent = FakeAgent([ASSIGNED])
+        lander = FakeLander(Landing("conflict", "m" * 40, detail="parser.py: clash"))
+
+        outcome = Verifier(agent, tmp_path, _passing, lander).verify_one()
+
+        redo = next(args for tool, args in agent.calls if tool == "request_task_redo")
+        assert (
+            outcome.status,
+            all(t in redo["reason"] for t in ("parser.py: clash", "main", HEAD)),
+            agent.reports,
+            lander.rejected,
+        ) == ("rejected", True, [], [("x", BASE, HEAD)])
+
+    def test_a_landing_that_could_not_be_made_never_closes_the_card(
+        self, tmp_path: Path
+    ) -> None:
+        """Not the builder's fault, so it is not sent back; the run stops and says so."""
+        agent = FakeAgent([ASSIGNED, ASSIGNED])
+        lander = FakeLander(Landing("failed", detail="main could not be moved"))
+
+        outcomes = Verifier(agent, tmp_path, _passing, lander).run()
+
+        assert (
+            [o.status for o in outcomes],
+            [r["status"] for r in agent.reports],
+            "main could not be moved" in agent.reports[0]["message"],
+        ) == (["cannot_land"], ["in_progress"], True)
+
+    def test_an_integration_cards_work_is_landed_too(self, tmp_path: Path) -> None:
+        """The product check lands the card named by ``integration_card``."""
+        agent, lander = FakeAgent([PRODUCT]), FakeLander()
+
+        Verifier(agent, tmp_path, _passing, lander).verify_one()
+
+        assert [card for card, _, _ in lander.landed] == ["i"]

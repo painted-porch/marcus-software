@@ -27,6 +27,7 @@ It holds the frame the moved code has to fit (one module that talks to the kerne
 | The door against a real kernel server, model off | `tests/integration/test_door_against_a_real_kernel.py` |
 | The reader of a Claude Code session log, and the parsers it uses | `marcus_software/transcript_reader.py`, `marcus_software/worker_intent.py` |
 | The verifier, which claims "verify" and "verify-product" cards, passes good work and sends failed work back | `marcus_software/verifier.py` |
+| The landing, which puts checked work on `main` | `marcus_software/landing.py` |
 
 What arrives, in the order the kernel's plan gives it:
 
@@ -73,7 +74,7 @@ The kernel's handoff never overwrites a key the `verify` card already holds, so 
 That holds only when the board's setup writes `verification_commands` on the `verify` card: if setup leaves them out, a builder's evidence carrying that key would fill it in through the handoff. The decomposer that sets up software boards ([#966](https://github.com/painted-porch/marcus/issues/966)) must always write them.
 The verifier checks the builder's commit out in a fresh, detached git worktree, so no builder's checkout is touched, and runs each command there.
 With a baseline, it first refuses a commit equal to the baseline (no work) or one that does not descend from it.
-When every command exits 0 it closes the card with `{"verdict": "passed", "checks": [...], "commit": ..., "baseline": ...}`; each check records the command, its exit code, its time and the end of its output.
+When every command exits 0 it puts the work on `main` (below), then closes the card with `{"verdict": "passed", "checks": [...], "commit": ..., "baseline": ..., "landing": ...}`; each check records the command, its exit code, its time and the end of its output.
 It makes no model calls.
 
 It takes `verify-product` cards the same way ([#967](https://github.com/painted-porch/marcus/issues/967)).
@@ -89,6 +90,25 @@ The kernel allows three redos of a card; when it refuses a fourth, the verifier 
 A card whose builder named no commit is sent back the same way; a card set up without its commands is declined, since no redo can fix that.
 On a kernel before 2.9.0 the redo is sent, but the `verify` card stays held until its claim lapses.
 It registers with the role `verifier`; a project should offer its other cards only to builders (`offered_to_roles`, kernel contract 2.7.0), because no kernel tool lets an agent hand back a card it was offered.
+
+#### Putting the work on `main`
+
+The verifier lands passing work itself ([#968](https://github.com/painted-porch/marcus/issues/968)), before it closes its card, because the close opens the cards that build on that work.
+It lands only the files the card's own commits changed, at the commit that was checked.
+Another session's change to the same file is kept; a real conflict changes nothing, and the card goes back to its builder with the reason.
+The new commit is built without touching any folder, and `main` then moves in one step or not at all.
+
+The close's `landing.status` says what happened:
+
+| Status | Meaning |
+| --- | --- |
+| `landed` | the work is now on `main`, in one commit |
+| `already_landed` | `main` had it; until [#969](https://github.com/painted-porch/marcus/issues/969) the kernel also merges a builder's work when its card closes, before it is checked |
+| `no_changes` | the card changed nothing that `main` lacks |
+
+If the work passes but `main` cannot be moved, the card is not closed, its progress says why, and the verifier stops with `cannot_land`.
+Uncommitted files in the way of a landing are moved to `.git/marcus-set-aside/`, and `landing.set_aside` names the folder.
+A rejected attempt is remembered under `refs/marcus/rejected/`, so the fix that follows brings that attempt's other files with it.
 
 Run it against a server, in the project's repository:
 

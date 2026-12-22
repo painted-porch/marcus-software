@@ -315,3 +315,72 @@ def test_a_failed_product_check_sends_the_integration_card_back(
         "rejected",
         "productfail-i",
     )
+
+
+def _build_on(builder: Any, repo: Path, branch: str) -> str:
+    """The builder claims its card, commits the parser on ``branch`` and closes."""
+    builder.pull()
+    _git(repo, "checkout", "-q", "-B", branch)
+    (repo / "parser.py").write_text("def parse(s):\n    return s.split(',')\n")
+    _git(repo, "add", "parser.py")
+    _git(repo, "commit", "-q", "-m", "parser")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    builder.report("completed", "built", evidence={"commit": head, "branch": branch})
+    return head
+
+
+def _parser_on_main(repo: Path) -> bool:
+    return "parser.py" in _git(repo, "ls-tree", "--name-only", "main").splitlines()
+
+
+@pytest.mark.parametrize(
+    ("name", "branch", "kernel_merges", "status"),
+    [
+        # The kernel merges marcus/<agent id> when the builder closes.
+        ("lands-a", "marcus/lands-a-builder", True, "already_landed"),
+        # It knows no other branch, so this is the board after marcus#969.
+        ("lands-b", "work/parser", False, "landed"),
+    ],
+)
+def test_passing_work_is_on_main_when_the_check_closes(
+    running_kernel: kernel_server.ServerUnderTest,
+    tmp_path: Path,
+    name: str,
+    branch: str,
+    kernel_merges: bool,
+    status: str,
+) -> None:
+    """Whether or not the kernel merged first, main holds the work, once (#968)."""
+    repo, _ = _make_repo(tmp_path)
+    project = _seed(running_kernel.url, name, repo, CHECK)
+    _build_on(_agent(running_kernel.url, f"{name}-builder", project), repo, branch)
+    before = _parser_on_main(repo)
+    verifier_agent = _agent(running_kernel.url, f"{name}-v", project, role=ROLE)
+
+    outcome = Verifier(verifier_agent, repo).verify_one(max_asks=1)
+
+    landings = _git(repo, "log", "--format=%s", "main", "--", "parser.py").splitlines()
+    assert (
+        before,
+        outcome.status,
+        outcome.to_json()["detail"]["landing"]["status"],
+        _parser_on_main(repo),
+        len(landings),
+    ) == (kernel_merges, "passed", status, True, 1)
+
+
+def test_failed_work_the_kernel_did_not_merge_stays_off_main(
+    running_kernel: kernel_server.ServerUnderTest, tmp_path: Path
+) -> None:
+    """The check fails: main is where it was (#968)."""
+    repo, start = _make_repo(tmp_path)
+    fails = "python -c 'raise SystemExit(5)'"
+    project = _seed(running_kernel.url, "lands-c", repo, fails)
+    builder = _agent(running_kernel.url, "lands-c-builder", project)
+    _build_on(builder, repo, "work/parser")
+    verifier_agent = _agent(running_kernel.url, "lands-c-v", project, role=ROLE)
+
+    outcome = Verifier(verifier_agent, repo).verify_one(max_asks=1)
+
+    assert (outcome.status, _git(repo, "rev-parse", "main")) == ("rejected", start)

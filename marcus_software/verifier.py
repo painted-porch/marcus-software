@@ -1,5 +1,5 @@
 """
-The verifier: an agent that claims ``verify`` cards and passes good work.
+The verifier: claims check cards, lands good work and sends the rest back.
 
 Verification is a card (painted-porch/marcus, decided 2026-11-13). A builder
 closes an ``implement`` card on its own evidence; a ``verify`` card that
@@ -23,12 +23,11 @@ What it checks comes from the verify card's ``inputs``:
 
 The commands run at the builder's commit in a fresh detached worktree, so the
 builders' own checkouts are never touched. When every command exits 0 the
-card closes with ``{"verdict": "passed", "checks": [...], ...}``.
-
-This is the passing path only (painted-porch/marcus#964). Sending failed work
-back is step 3.4 (#965): until then a failed check is reported as progress,
-the card is not closed, and the claim lapses back to the board. The verifier
-makes no model calls.
+verifier puts the work on ``main`` (``marcus_software.landing``, marcus#968)
+and then closes the card with ``{"verdict": "passed", "checks": [...], ...}``.
+When a command fails, or the work conflicts with ``main``, it lands nothing
+and sends the builder's card back while it still holds its own (marcus#965).
+The verifier makes no model calls.
 """
 
 from __future__ import annotations
@@ -45,6 +44,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+
+from marcus_software.landing import GitLanding, Lander
 
 #: The card type this agent checks.
 VERIFY_TYPE = "verify"
@@ -571,7 +572,8 @@ class Outcome:
     ----------
     status : str
         ``passed``; ``rejected`` (sent back for redo); ``declined`` (could
-        not be verified); ``cannot_send_back``; ``not_a_verify_card``;
+        not be verified); ``cannot_send_back``; ``cannot_land`` (passed, but
+        could not be put on ``main``); ``not_a_verify_card``;
         ``retry``, ``drained``, ``error`` or ``holding``.
     card_id : Optional[str]
         The card it concerned, if any.
@@ -592,12 +594,12 @@ class Outcome:
 
 
 #: The outcomes after which ``run`` stops.
-STOPPING = ("drained", "error", "not_a_verify_card", "holding")
+STOPPING = ("drained", "error", "not_a_verify_card", "holding", "cannot_land")
 
 
 class Verifier:
     """
-    Pull verify cards and pass the good work.
+    Pull verify cards, land the good work on ``main`` and send the rest back.
 
     Parameters
     ----------
@@ -607,6 +609,8 @@ class Verifier:
         The project's git repository.
     check : Callable[[Path, Plan], Verdict]
         How one card's work is checked; ``check_work`` by default.
+    lander : Optional[Lander]
+        How passing work reaches ``main``; ``GitLanding`` by default.
     """
 
     def __init__(
@@ -614,10 +618,14 @@ class Verifier:
         agent: Agent,
         repo: Path,
         check: Callable[[Path, Plan], Verdict] = check_work,
+        lander: Optional[Lander] = None,
     ) -> None:
         self.agent = agent
         self.repo = repo
         self.check = check
+        self.lander: Lander = (
+            lander if lander is not None else GitLanding(repo, agent.agent_id)
+        )
 
     def verify_one(
         self, absorb: bool = True, max_asks: Optional[int] = None
@@ -662,19 +670,48 @@ class Verifier:
                 card_id, f"The card cannot be verified as it was set up: {error}"
             )
         verdict = self.check(self.repo, plan)
+        card = implement_card_of(task) or str(card_id)
         if not verdict.passed:
+            self.lander.remember_rejected(card, plan.baseline, verdict.commit)
             return self._send_back(task, card_id, list(verdict.reasons), verdict)
-        evidence = verdict.to_evidence()
+        # Before the close, never after: the close opens the cards that build
+        # on this work, and they start from main (marcus#968).
+        landing = self.lander.land(card, plan.baseline, verdict.commit)
+        evidence = {**verdict.to_evidence(), "landing": landing.to_evidence()}
+        if landing.status == "conflict":
+            self.lander.remember_rejected(card, plan.baseline, verdict.commit)
+            return self._send_back(
+                task,
+                card_id,
+                [
+                    f"the checks passed at {verdict.commit}, but the work "
+                    f"conflicts with what is now on main: {landing.detail}. Merge "
+                    f"main into the work ({verdict.commit}), settle the conflict, "
+                    "commit, and close the card again"
+                ],
+                evidence,
+            )
+        if not landing.ok:
+            # Not the builder's doing, so nothing is sent back, and the card
+            # is not closed: a close would say the work is on main.
+            self.agent.report(
+                "in_progress",
+                f"The checks passed at {verdict.commit}, but the work could not "
+                f"be put on main: {landing.detail}",
+                progress=90,
+            )
+            return Outcome("cannot_land", card_id, {**evidence, "why": landing.detail})
         if task.get("task_type") == VERIFY_PRODUCT_TYPE:
             evidence["probes"] = evidence["checks"]
         reply = self.agent.report(
             "completed",
-            f"Passed {len(verdict.checks)} checks at {verdict.commit}.",
+            f"Passed {len(verdict.checks)} checks at {verdict.commit}; "
+            f"{landing.status.replace('_', ' ')} on main.",
             evidence=evidence,
         )
         if reply.get("success") is False:
             return Outcome("error", card_id, reply)
-        return Outcome("passed", card_id, verdict)
+        return Outcome("passed", card_id, evidence)
 
     def _send_back(
         self,
