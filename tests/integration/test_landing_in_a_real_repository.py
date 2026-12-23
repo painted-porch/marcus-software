@@ -3,8 +3,8 @@ Integration tests: the verifier lands checked work on ``main`` (marcus#968).
 
 Real git, no kernel. Each test builds a repository the way a run leaves it:
 ``main`` checked out in the project folder, builders' commits on their own
-branches in their own worktrees. The kernel still lands work too until
-marcus#969, so several tests put its landing on ``main`` first.
+branches in their own worktrees. Kernels before contract 2.13.0 landed work too
+(marcus#969), so several tests put such a landing on ``main`` first.
 """
 
 import subprocess  # nosec B404 - the test's own git fixture

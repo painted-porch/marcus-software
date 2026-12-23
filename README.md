@@ -109,7 +109,7 @@ The close's `landing.status` says what happened:
 | Status | Meaning |
 | --- | --- |
 | `landed` | the work is now on `main`, in one commit |
-| `already_landed` | `main` had it; until [#969](https://github.com/painted-porch/marcus/issues/969) the kernel also merges a builder's work when its card closes, before it is checked |
+| `already_landed` | `main` had it; a kernel older than contract 2.13.0 ([#969](https://github.com/painted-porch/marcus/issues/969)) also merges a builder's work when its card closes, before it is checked |
 | `no_changes` | the card changed nothing that `main` lacks |
 
 If the work passes but `main` cannot be moved, the card is not closed, its progress says why, and the verifier stops with `cannot_land`.
