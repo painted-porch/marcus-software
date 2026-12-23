@@ -371,6 +371,33 @@ class TestWhereTheWorkStarts:
 
         assert verdict.baseline == start
 
+    @pytest.mark.parametrize("other", ["marcus/aaa", "marcus/zzz"])
+    def test_without_a_branch_another_builders_start_is_not_taken_for_it(
+        self, repo: Tuple[Path, str, str], other: str
+    ) -> None:
+        """
+        The builder names only its commit (Codex P2 on #12).
+
+        Its second card started afresh after unfinished work, then it took in
+        a main on which another builder's card started. Both starts are in
+        its history and neither comes before the other; whichever name sorts
+        first must not decide. It wrote nothing, so its card must fail.
+        """
+        root, _, _ = repo
+        self._two_cards(root)
+        own_start = self._start(root, 3)
+        self._commit(root, "main", "landed.py")
+        _git(root, "commit", "-q", "--amend", "-m", "Land task z (checked by v)")
+        landed = _git(root, "rev-parse", "main")
+        _git(root, "update-ref", f"refs/marcus/start/{other}/1", landed)
+        _git(root, "checkout", "-q", self.BRANCH)
+        _git(root, "merge", "-q", "--no-edit", "main")
+        idle = _git(root, "rev-parse", "HEAD")
+
+        verdict = check_work(root, Plan("y", idle, None, ()))
+
+        assert (verdict.passed, verdict.baseline) == (False, own_start)
+
     def test_with_no_start_it_is_where_the_work_left_main(
         self, repo: Tuple[Path, str, str]
     ) -> None:

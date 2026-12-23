@@ -379,8 +379,15 @@ class RealGit:
         Return where the launcher says this work's card started, or None.
 
         A session keeps one branch for all its cards and each card starts
-        where the script put the branch, so of the starts the work descends
-        from, its own is the one that descends from all the others.
+        where the script put the branch, so of the branch's starts the work
+        descends from, its own is the one that descends from all the others.
+
+        When the builder named no branch with a start, every branch's starts
+        are looked at. Another session's start is in this work's history only
+        because the builder took ``main`` in, so it is on ``main``. This
+        session's own is not, unless its branch held nothing of its own then,
+        and in that case nothing of its own is before it. So starts that are
+        not on ``main`` come first (Codex P2 on #12).
 
         Parameters
         ----------
@@ -389,13 +396,13 @@ class RealGit:
         commit : str
             The commit the builder reported.
         branch : str
-            The branch it named. When it named none with a start, every
-            branch's starts are looked at.
+            The branch it named, or an empty string.
 
         Returns
         -------
         Optional[str]
-            The start's commit id.
+            The start's commit id; None too when the starts do not lie in one
+            line, so that which of them is the card's cannot be told.
         """
         for folder in ([f"{START_REFS}/{branch}/"] if branch else []) + [START_REFS]:
             listed = self._git(
@@ -405,12 +412,12 @@ class RealGit:
                 "--format=%(objectname)",
                 folder,
             )
-            start: Optional[str] = None
-            for candidate in listed.stdout.split() if listed.returncode == 0 else []:
-                if start is None or self.is_ancestor(repo, start, candidate):
-                    start = candidate
-            if start is not None:
-                return start
+            found = listed.stdout.split() if listed.returncode == 0 else []
+            own = [start for start in found if not self.is_ancestor(repo, start, MAIN)]
+            starts = own or found
+            for start in starts:
+                if all(self.is_ancestor(repo, other, start) for other in starts):
+                    return start
         return None
 
     def left_main_at(self, repo: Path, commit: str) -> Optional[str]:
