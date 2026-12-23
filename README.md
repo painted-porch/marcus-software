@@ -61,14 +61,14 @@ It reads what to check from the `verify` card's `inputs`:
 
 | Input | Written by | What it is |
 | --- | --- | --- |
-| `verification_commands` | whoever set up the board | the commands to run, in order; never the builder's choice |
+| `verification_commands` | whoever set up the board | the commands to run, in order; never the builder's choice. An empty list means there is nothing to run: the verifier checks only that the card has a new commit, and lands it |
 | `commit`, or `branch` | the builder, through the kernel's handoff of its evidence | the work to check |
 | `baseline_commit.<implement card>` | the kernel, from contract 2.8.0 | the commit the builder's claim started from |
-| `implement_card` (on a `verify-product` card, `integration_card`) | whoever set up the board | the id of the card it checks, so failed work can be sent back and that card's baseline is the one used; without it, the card named by the one baseline key |
+| `implement_card`, or the key for the card's type (below) | whoever set up the board | the id of the card it checks, so failed work can be sent back and that card's baseline is the one used; without it, the card named by the one baseline key |
 
 The kernel's handoff is cumulative: a closing card's own inputs ride on to the cards after it.
 So on a chain (B after A), B's check carries A's baseline as well as B's, and a product check carries the `implement_card` of the verify card before its integration card.
-The verifier therefore reads the name its card's type says (`implement_card` on a `verify` card, `integration_card` on a `verify-product` card) and uses only that card's baseline; a card with two baselines and no name is declined.
+The verifier therefore reads the name its card's type says, and uses only that card's baseline; a card with two baselines and no name is declined.
 
 The kernel's handoff never overwrites a key the `verify` card already holds, so a builder cannot replace the commands that check its work.
 That holds only when the board's setup writes `verification_commands` on the `verify` card: if setup leaves them out, a builder's evidence carrying that key would fill it in through the handoff. The decomposer that sets up software boards ([#966](https://github.com/painted-porch/marcus/issues/966)) must always write them.
@@ -77,10 +77,16 @@ With a baseline, it first refuses a commit equal to the baseline (no work) or on
 When every command exits 0 it puts the work on `main` (below), then closes the card with `{"verdict": "passed", "checks": [...], "commit": ..., "baseline": ..., "landing": ...}`; each check records the command, its exit code, its time and the end of its output.
 It makes no model calls.
 
-It takes `verify-product` cards the same way ([#967](https://github.com/painted-porch/marcus/issues/967)).
-The kernel's `verification_cards` option (contract 2.10.0) writes one after each `integration` card, naming that card in `integration_card` instead of `implement_card`, and declares that its close must carry `verdict` and `probes`.
-The verifier runs the card's commands at the integration card's commit, closes it with the same evidence plus `probes`, a copy of `checks`, and sends failed work back to the integration card.
-Without this, nothing on a board made with the option takes the product check, and the README card behind it never opens.
+It takes four kinds of check card, one for each kind of card a builder works on:
+
+| Check card | Checks | Names it in |
+| --- | --- | --- |
+| `verify` | `implement` | `implement_card` |
+| `verify-product` | `integration` | `integration_card`; its close also carries `probes`, a copy of `checks` |
+| `verify-documentation` | `documentation` | `documentation_card` |
+| `verify-design` | `design` | `design_card` |
+
+Every one of them lands the card it checks, so documentation and design cards have a check too, usually with no command ([#969](https://github.com/painted-porch/marcus/issues/969)).
 
 When a check fails, the verifier sends the work back while it still holds its own card ([#965](https://github.com/painted-porch/marcus/issues/965)).
 The order matters: closing a card releases its holder, and the kernel refuses a redo from an agent holding nothing.
@@ -103,7 +109,7 @@ The close's `landing.status` says what happened:
 | Status | Meaning |
 | --- | --- |
 | `landed` | the work is now on `main`, in one commit |
-| `already_landed` | `main` had it; until [#969](https://github.com/painted-porch/marcus/issues/969) the kernel also merges a builder's work when its card closes, before it is checked |
+| `already_landed` | `main` had it; a kernel older than contract 2.13.0 ([#969](https://github.com/painted-porch/marcus/issues/969)) also merges a builder's work when its card closes, before it is checked |
 | `no_changes` | the card changed nothing that `main` lacks |
 
 If the work passes but `main` cannot be moved, the card is not closed, its progress says why, and the verifier stops with `cannot_land`.

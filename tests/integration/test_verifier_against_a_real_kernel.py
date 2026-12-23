@@ -335,12 +335,13 @@ def _parser_on_main(repo: Path) -> bool:
 
 
 @pytest.mark.parametrize(
-    ("name", "branch", "kernel_merges", "status"),
+    ("name", "branch"),
     [
-        # The kernel merges marcus/<agent id> when the builder closes.
-        ("lands-a", "marcus/lands-a-builder", True, "already_landed"),
-        # It knows no other branch, so this is the board after marcus#969.
-        ("lands-b", "work/parser", False, "landed"),
+        # A kernel before contract 2.13.0 (marcus#969) merges this branch when
+        # the builder closes; a later one merges nothing.
+        ("lands-a", "marcus/lands-a-builder"),
+        # No kernel ever merged a branch of another name.
+        ("lands-b", "work/parser"),
     ],
 )
 def test_passing_work_is_on_main_when_the_check_closes(
@@ -348,8 +349,6 @@ def test_passing_work_is_on_main_when_the_check_closes(
     tmp_path: Path,
     name: str,
     branch: str,
-    kernel_merges: bool,
-    status: str,
 ) -> None:
     """Whether or not the kernel merged first, main holds the work, once (#968)."""
     repo, _ = _make_repo(tmp_path)
@@ -362,12 +361,11 @@ def test_passing_work_is_on_main_when_the_check_closes(
 
     landings = _git(repo, "log", "--format=%s", "main", "--", "parser.py").splitlines()
     assert (
-        before,
         outcome.status,
         outcome.to_json()["detail"]["landing"]["status"],
         _parser_on_main(repo),
         len(landings),
-    ) == (kernel_merges, "passed", status, True, 1)
+    ) == ("passed", "already_landed" if before else "landed", True, 1)
 
 
 def test_failed_work_the_kernel_did_not_merge_stays_off_main(

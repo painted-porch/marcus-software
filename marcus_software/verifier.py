@@ -47,14 +47,22 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tupl
 
 from marcus_software.landing import GitLanding, Lander
 
-#: The card type this agent checks.
+#: The check that follows a builder's implement card.
 VERIFY_TYPE = "verify"
-#: The product check that follows an integration card (marcus#967); it is
-#: worked the same way, at the integration card's commit, and its close
+#: The product check that follows an integration card (marcus#967); its close
 #: reports its runs as ``probes``, the field that type requires.
 VERIFY_PRODUCT_TYPE = "verify-product"
+#: Every check this agent takes, with the input in which setup names the card
+#: it checks. Documentation and design cards have one too, because a check is
+#: what puts a card's work on ``main`` once the kernel stops (marcus#969).
+CHECKED_CARD_KEYS: Dict[str, str] = {
+    VERIFY_TYPE: "implement_card",
+    VERIFY_PRODUCT_TYPE: "integration_card",
+    "verify-documentation": "documentation_card",
+    "verify-design": "design_card",
+}
 #: Every card type this agent checks.
-CHECK_TYPES: Tuple[str, ...] = (VERIFY_TYPE, VERIFY_PRODUCT_TYPE)
+CHECK_TYPES: Tuple[str, ...] = tuple(CHECKED_CARD_KEYS)
 #: The role and skills it registers with (contract 2.7.0 offers by role).
 ROLE = "verifier"
 SKILLS: Tuple[str, ...] = ("verify",)
@@ -66,11 +74,6 @@ BASELINE_PREFIX = "baseline_commit."
 COMMAND_TIMEOUT = 900.0
 #: Characters of a command's output kept in the evidence.
 OUTPUT_TAIL = 2000
-#: The verify card's input that names the implement card it checks, written
-#: at setup; the kernel's baseline key names it too, from contract 2.8.0.
-IMPLEMENT_KEY = "implement_card"
-#: The verify-product card's input that names the integration card it checks.
-INTEGRATION_KEY = "integration_card"
 #: The defect kind a failed check reports with the redo.
 DEFECT_TYPE = "implementation_gap"
 #: The kernel's refusal of a redo past its bound (three redos per card).
@@ -209,10 +212,10 @@ def plan_for(task: Dict[str, Any]) -> Plan:
     """
     inputs = task.get("inputs") or {}
     commands = inputs.get(COMMANDS_KEY)
-    if (
-        not isinstance(commands, list)
-        or not commands
-        or not all(isinstance(c, str) and c.strip() for c in commands)
+    # An empty list is setup saying there is nothing to run: the work is still
+    # checked to be real and landed (marcus#969). A missing one is a mistake.
+    if not isinstance(commands, list) or not all(
+        isinstance(c, str) and c.strip() for c in commands
     ):
         raise PlanError(
             f"the card's inputs carry no {COMMANDS_KEY} list of commands; they are "
@@ -500,14 +503,10 @@ def named_card_of(task: Dict[str, Any]) -> Optional[str]:
     Returns
     -------
     Optional[str]
-        ``integration_card`` on a verify-product card, ``implement_card`` on
-        any other; None when setup did not write it.
+        The input :data:`CHECKED_CARD_KEYS` gives for its type; None when
+        setup did not write it.
     """
-    key = (
-        INTEGRATION_KEY
-        if task.get("task_type") == VERIFY_PRODUCT_TYPE
-        else IMPLEMENT_KEY
-    )
+    key = CHECKED_CARD_KEYS.get(str(task.get("task_type")), "implement_card")
     named = (task.get("inputs") or {}).get(key)
     if isinstance(named, str) and named.strip():
         return named.strip()
@@ -526,8 +525,7 @@ def implement_card_of(task: Dict[str, Any]) -> Optional[str]:
     Returns
     -------
     Optional[str]
-        ``implement_card`` (or, on a verify-product card, ``integration_card``)
-        from its inputs, written at setup; else the card
+        The card its inputs name for its type, written at setup; else the card
         named by its one kernel baseline key; else None. A verifier card's
         context names no other card, so nothing else can say.
     """
@@ -703,10 +701,14 @@ class Verifier:
             return Outcome("cannot_land", card_id, {**evidence, "why": landing.detail})
         if task.get("task_type") == VERIFY_PRODUCT_TYPE:
             evidence["probes"] = evidence["checks"]
+        ran = (
+            f"Passed {len(verdict.checks)} checks at"
+            if verdict.checks
+            else "No check command was set for this card. There is work at"
+        )
         reply = self.agent.report(
             "completed",
-            f"Passed {len(verdict.checks)} checks at {verdict.commit}; "
-            f"{landing.status.replace('_', ' ')} on main.",
+            f"{ran} {verdict.commit}; {landing.status.replace('_', ' ')} on main.",
             evidence=evidence,
         )
         if reply.get("success") is False:
@@ -753,7 +755,7 @@ class Verifier:
             self.agent.report(
                 "in_progress",
                 f"Verification failed ({why}) but the card names no implement "
-                f"card to send back: no {IMPLEMENT_KEY} input and no single "
+                "card to send back: setup wrote none and there is no single "
                 "kernel baseline key.",
                 progress=50,
             )

@@ -873,3 +873,80 @@ class TestLandingTheWork:
         Verifier(agent, tmp_path, _passing, lander).verify_one()
 
         assert [card for card, _, _ in lander.landed] == ["i"]
+
+
+def _check(task_type: str, **inputs: Any) -> Dict[str, Any]:
+    """A check card of a type, as a pull offers it."""
+    return {
+        "status": "assigned",
+        "task": {
+            **_verify_task(commit=HEAD, **inputs),
+            "task_type": task_type,
+        },
+    }
+
+
+class TestEveryBuildersCardLands:
+    """Once the kernel stops merging, a check is what lands a card (marcus#969)."""
+
+    @pytest.mark.parametrize(
+        ("task_type", "key"),
+        [
+            ("verify", "implement_card"),
+            ("verify-product", "integration_card"),
+            ("verify-documentation", "documentation_card"),
+            ("verify-design", "design_card"),
+        ],
+    )
+    def test_each_check_type_lands_the_card_it_names(
+        self, tmp_path: Path, task_type: str, key: str
+    ) -> None:
+        """A name that rode down from an upstream check is never used."""
+        others = {
+            k: "upstream"
+            for k in (
+                "implement_card",
+                "integration_card",
+                "documentation_card",
+                "design_card",
+            )
+            if k != key
+        }
+        card = _check(task_type, verification_commands=["true"], **{key: "c"}, **others)
+        agent, lander = FakeAgent([card]), FakeLander()
+
+        outcome = Verifier(agent, tmp_path, _passing, lander).verify_one()
+
+        assert (outcome.status, [c for c, _, _ in lander.landed]) == ("passed", ["c"])
+
+    def test_an_empty_command_list_is_a_check_with_nothing_to_run(self) -> None:
+        """Setup wrote the list and left it empty: the work is still landed."""
+        card = _check("verify-documentation", verification_commands=[])["task"]
+
+        assert plan_for(card).commands == ()
+
+    @pytest.mark.parametrize("commands", [None, "pytest", [""], [1]])
+    def test_a_missing_or_malformed_list_is_still_refused(self, commands: Any) -> None:
+        """Only an explicit empty list says that nothing is to be run."""
+        with pytest.raises(PlanError, match="verification_commands"):
+            plan_for(_check("verify", verification_commands=commands)["task"])
+
+    def test_the_close_says_when_no_command_was_run(self, tmp_path: Path) -> None:
+        """The record must not read as if the work had been tested."""
+
+        def nothing_run(repo: Path, plan: Plan) -> Verdict:
+            return Verdict(True, plan.commit, plan.baseline, (), ())
+
+        card = _check("verify", verification_commands=[], implement_card="x")
+        agent = FakeAgent([card])
+
+        Verifier(agent, tmp_path, nothing_run, FakeLander()).verify_one()
+
+        report = agent.reports[0]
+        assert (
+            report["evidence"]["checks"],
+            "No check command" in report["message"],
+        ) == (
+            [],
+            True,
+        )
