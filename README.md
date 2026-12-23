@@ -74,7 +74,7 @@ The kernel's handoff never overwrites a key the `verify` card already holds, so 
 That holds only when the board's setup writes `verification_commands` on the `verify` card: if setup leaves them out, a builder's evidence carrying that key would fill it in through the handoff. The decomposer that sets up software boards ([#966](https://github.com/painted-porch/marcus/issues/966)) must always write them.
 The verifier checks the builder's commit out in a fresh, detached git worktree, so no builder's checkout is touched, and runs each command there.
 With a baseline, it first refuses a commit that does not descend from it, or that holds no work of the builder's own.
-Work already on `main` that the builder only took in is not its own; a merge counts only when it settled something.
+Work already on `main` that the builder only took in is not its own; a merge counts only when its result is not the one git makes alone.
 The kernel closes a card without looking at git (from contract 2.14.0), so this is where a builder that committed nothing is caught.
 The reason names `refs/marcus/leftover/`, where the launcher keeps files a session left uncommitted.
 When every command exits 0 it puts the work on `main` (below), then closes the card with `{"verdict": "passed", "checks": [...], "commit": ..., "baseline": ..., "landing": ...}`; each check records the command, its exit code, its time and the end of its output.

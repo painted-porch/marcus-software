@@ -322,9 +322,9 @@ class RealGit:
         Say whether the builder committed anything itself since ``baseline``.
 
         Other cards' work reaches a builder as landing commits on ``main``,
-        and a merge that brings them in is git's own unless it settled a file
-        differently from both sides. Neither is this card's work. Anything
-        else is, on whatever branch the builder committed it.
+        and a merge that brings them in is git's own unless its result is not
+        the one git makes alone. Neither is this card's work. Anything else
+        is, on whatever branch the builder committed it.
 
         Parameters
         ----------
@@ -342,24 +342,21 @@ class RealGit:
         """
         span = (commit, "--not", baseline, "--")
         commits = self._git(repo, "log", "--no-merges", "--format=%H %s", *span)
-        settled = self._git(
-            repo,
-            "log",
-            "--merges",
-            "--diff-merges=combined",
-            "--name-only",
-            "--format=",
-            *span,
-        )
-        if commits.returncode != 0 or settled.returncode != 0 or settled.stdout.strip():
-            return True
-        return any(
+        if commits.returncode != 0 or any(
             not subject.startswith(LANDING_SUBJECT)
             or not self.is_ancestor(repo, sha, MAIN)
             for sha, _, subject in (
                 line.partition(" ") for line in commits.stdout.splitlines()
             )
-        )
+        ):
+            return True
+        merges = ("log", "--merges", "--name-only", "--format=")
+        settled = self._git(repo, *merges, "--diff-merges=remerge", *span)
+        if settled.returncode != 0:
+            # Git before 2.35 cannot redo the merge to compare. This names a
+            # file both sides changed as well, so it errs towards "work".
+            settled = self._git(repo, *merges, "--diff-merges=combined", *span)
+        return settled.returncode != 0 or bool(settled.stdout.strip())
 
     def add_worktree(self, repo: Path, where: Path, commit: str) -> None:
         """Check ``commit`` out, detached, at ``where``."""

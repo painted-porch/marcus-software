@@ -207,6 +207,27 @@ class TestWhoseWorkItIs:
 
         assert (verdict.passed, "no commits" in verdict.reasons[0]) == (False, True)
 
+    def test_a_merge_git_did_alone_in_one_file_is_not_work(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """Both sides changed the file and git put them together (Codex P2 on #11)."""
+        root, _, _ = repo
+        lines = [f"line {n}\n" for n in range(20)]
+        (root / "shared.py").write_text("".join(lines))
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "shared")
+        self._builder(root, "main")
+        (root / "shared.py").write_text("".join(["mine\n"] + lines[1:]))
+        _git(root, "commit", "-q", "-am", "an earlier attempt")
+        baseline = _git(root, "rev-parse", "HEAD")
+        _git(root, "checkout", "-q", "main")
+        (root / "shared.py").write_text("".join(lines[:-1] + ["theirs\n"]))
+        _git(root, "commit", "-q", "-am", "Land task other (checked by verifier-p)")
+        _git(root, "checkout", "-q", "marcus/builder")
+        _git(root, "merge", "-q", "--no-edit", "main")
+
+        assert not check_work(root, Plan("y", "marcus/builder", baseline, ())).passed
+
     def test_a_merge_that_settled_a_conflict_is_work(
         self, repo: Tuple[Path, str, str]
     ) -> None:
