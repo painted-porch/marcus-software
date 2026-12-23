@@ -53,7 +53,9 @@ class TestPlanFor:
             **{"baseline_commit.x": BASE},
         )
 
-        assert plan_for(task) == Plan("y", HEAD, BASE, ("pytest -q", "ruff check ."))
+        assert plan_for(task) == Plan(
+            "y", HEAD, BASE, ("pytest -q", "ruff check ."), "marcus/builder"
+        )
 
     def test_the_branch_stands_in_when_no_commit_is_given(self) -> None:
         """A builder that names only its branch is checked at the branch's tip."""
@@ -163,8 +165,12 @@ class FakeGit:
         refs: Optional[Dict[str, str]] = None,
         ancestors: Optional[List[Tuple[str, str]]] = None,
         own_work: bool = True,
+        start: Optional[str] = None,
+        left_main: Optional[str] = None,
     ) -> None:
         self.own_work = own_work
+        self.start = start
+        self.left_main = left_main
         self.refs = refs if refs is not None else {HEAD: HEAD, BASE: BASE}
         self.ancestors = ancestors if ancestors is not None else [(BASE, HEAD)]
         self.checked_out: List[str] = []
@@ -178,6 +184,12 @@ class FakeGit:
 
     def has_own_work(self, repo: Path, baseline: str, commit: str) -> bool:
         return self.own_work
+
+    def recorded_start(self, repo: Path, commit: str, branch: str) -> Optional[str]:
+        return self.start
+
+    def left_main_at(self, repo: Path, commit: str) -> Optional[str]:
+        return self.left_main
 
     def add_worktree(self, repo: Path, where: Path, commit: str) -> None:
         self.checked_out.append(commit)
@@ -261,6 +273,34 @@ class TestCheckWork:
         )
 
         assert (verdict.passed, "no commits" in verdict.reasons[0]) == (False, True)
+
+    @pytest.mark.parametrize(
+        ("start", "kernels", "left_main", "used"),
+        [
+            ("s" * 40, "k" * 40, "m" * 40, "s" * 40),
+            (None, "k" * 40, "m" * 40, "k" * 40),
+            (None, None, "m" * 40, "m" * 40),
+            (None, None, None, None),
+        ],
+    )
+    def test_where_the_work_starts_is_asked_in_order(
+        self,
+        tmp_path: Path,
+        start: Optional[str],
+        kernels: Optional[str],
+        left_main: Optional[str],
+        used: Optional[str],
+    ) -> None:
+        """The launcher's record, then the kernel's, then main (marcus#971)."""
+        git = FakeGit(
+            ancestors=[(c * 40, HEAD) for c in "skm"], start=start, left_main=left_main
+        )
+
+        verdict = check_work(
+            tmp_path, Plan("y", HEAD, kernels, ("pytest",)), git=git, run=_runner({})
+        )
+
+        assert (verdict.passed, verdict.baseline) == (True, used)
 
     def test_only_other_cards_work_since_the_baseline_fails(
         self, tmp_path: Path

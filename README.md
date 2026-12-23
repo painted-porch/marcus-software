@@ -63,7 +63,7 @@ It reads what to check from the `verify` card's `inputs`:
 | --- | --- | --- |
 | `verification_commands` | whoever set up the board | the commands to run, in order; never the builder's choice. An empty list means there is nothing to run: the verifier checks only that the card has a new commit, and lands it |
 | `commit`, or `branch` | the builder, through the kernel's handoff of its evidence | the work to check |
-| `baseline_commit.<implement card>` | the kernel, from contract 2.8.0 | the commit the builder's claim started from |
+| `baseline_commit.<implement card>` | the kernel, on contracts 2.8.0 to 2.14.0 | the commit the builder's claim started from; used only when the launcher recorded no start (below) |
 | `implement_card`, or the key for the card's type (below) | whoever set up the board | the id of the card it checks, so failed work can be sent back and that card's baseline is the one used; without it, the card named by the one baseline key |
 
 The kernel's handoff is cumulative: a closing card's own inputs ride on to the cards after it.
@@ -73,7 +73,15 @@ The verifier therefore reads the name its card's type says, and uses only that c
 The kernel's handoff never overwrites a key the `verify` card already holds, so a builder cannot replace the commands that check its work.
 That holds only when the board's setup writes `verification_commands` on the `verify` card: if setup leaves them out, a builder's evidence carrying that key would fill it in through the handoff. The decomposer that sets up software boards ([#966](https://github.com/painted-porch/marcus/issues/966)) must always write them.
 The verifier checks the builder's commit out in a fresh, detached git worktree, so no builder's checkout is touched, and runs each command there.
-With a baseline, it first refuses a commit that does not descend from it, or that holds no work of the builder's own.
+It first works out where the card's work starts, its **baseline**:
+
+1. the launcher's record: before each card, the session script names the commit the session is on, `refs/marcus/start/<branch>/<chore>`, and the verifier takes the latest one the builder's commit descends from;
+2. without one, the kernel's `baseline_commit.<card>`, on a kernel that sends it;
+3. without either, the last commit the work shares with `main`. Work committed on `main` itself then has no known start.
+
+The builder does not say where it started: that decides which work counts as its own.
+
+It then refuses a commit that does not descend from the baseline, or that holds no work of the builder's own.
 Work already on `main` that the builder only took in is not its own; a merge counts only when its result is not the one git makes alone.
 The kernel closes a card without looking at git (from contract 2.14.0), so this is where a builder that committed nothing is caught.
 The reason names `refs/marcus/leftover/`, where the launcher keeps files a session left uncommitted.
