@@ -158,3 +158,91 @@ def test_with_no_command_a_card_with_no_work_still_fails(
     missing = check_work(root, Plan("y", "no-such-commit", baseline, ()))
 
     assert (worked.passed, idle.passed, missing.passed) == (True, False, False)
+
+
+class TestWhoseWorkItIs:
+    """A card needs a commit of its builder's own (marcus#970).
+
+    The kernel refused a completion without one while the builder still held
+    the card. It no longer looks at git, so the verifier has to.
+    """
+
+    def _other_card_lands(self, root: Path, name: str = "other.py") -> str:
+        """Put another card on main as the verifier's landing does."""
+        (root / name).write_text("other\n")
+        _git(root, "add", name)
+        _git(root, "commit", "-q", "-m", "Land task other (checked by verifier-p)")
+        return _git(root, "rev-parse", "HEAD")
+
+    def _builder(self, root: Path, start: str) -> None:
+        _git(root, "checkout", "-q", "-B", "marcus/builder", start)
+
+    def test_taking_main_in_is_not_work(self, repo: Tuple[Path, str, str]) -> None:
+        """A builder that only fast-forwarded to main wrote nothing."""
+        root, baseline, _ = repo
+        landed = self._other_card_lands(root)
+
+        verdict = check_work(root, Plan("y", landed, baseline, (CHECK,)))
+
+        assert (verdict.passed, verdict.checks, "no commits" in verdict.reasons[0]) == (
+            False,
+            (),
+            True,
+        )
+
+    def test_a_merge_of_main_that_settled_nothing_is_not_work(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """An empty-handed merge commit is git's own, not the builder's."""
+        root, start, _ = repo
+        self._builder(root, start)
+        baseline = _git(root, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "fresh")
+        _git(root, "reset", "-q", "--hard", baseline)
+        _git(root, "checkout", "-q", "main")
+        self._other_card_lands(root)
+        _git(root, "checkout", "-q", "marcus/builder")
+        _git(root, "merge", "-q", "--no-edit", "main")
+
+        verdict = check_work(root, Plan("y", "marcus/builder", baseline, ()))
+
+        assert (verdict.passed, "no commits" in verdict.reasons[0]) == (False, True)
+
+    def test_a_merge_that_settled_a_conflict_is_work(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """A card sent back for a conflict may need nothing but the merge."""
+        root, start, _ = repo
+        self._builder(root, start)
+        (root / "shared.py").write_text("mine\n")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "attempt")
+        baseline = _git(root, "rev-parse", "HEAD")
+        _git(root, "checkout", "-q", "main")
+        self._other_card_lands(root, "shared.py")
+        _git(root, "checkout", "-q", "marcus/builder")
+        with pytest.raises(subprocess.CalledProcessError):
+            _git(root, "merge", "-q", "--no-edit", "main")
+        (root / "shared.py").write_text("both\n")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "settled")
+
+        assert check_work(root, Plan("y", "marcus/builder", baseline, ())).passed
+
+    def test_a_builder_that_commits_on_main_itself_has_worked(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """Without the launcher an agent may have no branch of its own."""
+        root, baseline, _ = repo
+        (root / "direct.py").write_text("mine\n")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "direct")
+
+        assert check_work(root, Plan("y", "main", baseline, ())).passed
+
+    def test_without_a_baseline_nothing_is_said_about_whose_it_is(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """No record of where the claim started: the commit is checked as it is."""
+        root, _, head = repo
+
+        assert check_work(root, Plan("y", head, None, ())).passed

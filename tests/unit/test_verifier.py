@@ -162,7 +162,9 @@ class FakeGit:
         self,
         refs: Optional[Dict[str, str]] = None,
         ancestors: Optional[List[Tuple[str, str]]] = None,
+        own_work: bool = True,
     ) -> None:
+        self.own_work = own_work
         self.refs = refs if refs is not None else {HEAD: HEAD, BASE: BASE}
         self.ancestors = ancestors if ancestors is not None else [(BASE, HEAD)]
         self.checked_out: List[str] = []
@@ -173,6 +175,9 @@ class FakeGit:
 
     def is_ancestor(self, repo: Path, older: str, newer: str) -> bool:
         return (older, newer) in self.ancestors
+
+    def has_own_work(self, repo: Path, baseline: str, commit: str) -> bool:
+        return self.own_work
 
     def add_worktree(self, repo: Path, where: Path, commit: str) -> None:
         self.checked_out.append(commit)
@@ -256,6 +261,25 @@ class TestCheckWork:
         )
 
         assert (verdict.passed, "no commits" in verdict.reasons[0]) == (False, True)
+
+    def test_only_other_cards_work_since_the_baseline_fails(
+        self, tmp_path: Path
+    ) -> None:
+        """The builder took main in and wrote nothing (marcus#970): nothing runs."""
+        run = _runner({})
+
+        verdict = check_work(
+            tmp_path,
+            Plan("y", HEAD, BASE, ("pytest",)),
+            git=FakeGit(own_work=False),
+            run=run,
+        )
+
+        assert (verdict.passed, run.ran, "no commits" in verdict.reasons[0]) == (
+            False,
+            [],
+            True,
+        )
 
     def test_a_commit_that_does_not_descend_from_the_baseline_fails(
         self, tmp_path: Path

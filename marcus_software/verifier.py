@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
-from marcus_software.landing import GitLanding, Lander
+from marcus_software.landing import LANDING_SUBJECT, MAIN, GitLanding, Lander
 
 #: The check that follows a builder's implement card.
 VERIFY_TYPE = "verify"
@@ -76,6 +76,17 @@ COMMAND_TIMEOUT = 900.0
 OUTPUT_TAIL = 2000
 #: The defect kind a failed check reports with the redo.
 DEFECT_TYPE = "implementation_gap"
+#: Where the launcher keeps files a session left uncommitted when its card
+#: ended (marcus#970): one commit per card, on the commit the session was at.
+LEFTOVER_REFS = "refs/marcus/leftover"
+#: Why a card whose builder committed nothing fails. The kernel closes such a
+#: card like any other from contract 2.14.0, so this is where it is caught.
+NO_WORK = (
+    "no commits of the builder's own since the claim's baseline, so there is no "
+    "work to check. If the builder left its files uncommitted, the launcher kept "
+    f"them: `git for-each-ref --sort=-creatordate {LEFTOVER_REFS}` lists them, and "
+    "`git cherry-pick` brings one back"
+)
 #: The kernel's refusal of a redo past its bound (three redos per card).
 REDO_LIMIT = "max_redo_count_exceeded"
 
@@ -272,6 +283,9 @@ class Git(Protocol):
     def is_ancestor(self, repo: Path, older: str, newer: str) -> bool:
         """Say whether ``older`` is an ancestor of ``newer``."""
 
+    def has_own_work(self, repo: Path, baseline: str, commit: str) -> bool:
+        """Say whether the builder committed anything itself since ``baseline``."""
+
     def add_worktree(self, repo: Path, where: Path, commit: str) -> None:
         """Check ``commit`` out, detached, at ``where``."""
 
@@ -301,6 +315,50 @@ class RealGit:
         """Say whether ``older`` is an ancestor of ``newer``."""
         return (
             self._git(repo, "merge-base", "--is-ancestor", older, newer).returncode == 0
+        )
+
+    def has_own_work(self, repo: Path, baseline: str, commit: str) -> bool:
+        """
+        Say whether the builder committed anything itself since ``baseline``.
+
+        Other cards' work reaches a builder as landing commits on ``main``,
+        and a merge that brings them in is git's own unless it settled a file
+        differently from both sides. Neither is this card's work. Anything
+        else is, on whatever branch the builder committed it.
+
+        Parameters
+        ----------
+        repo : Path
+            The project's git repository.
+        baseline : str
+            Where the claim started.
+        commit : str
+            The commit the builder reported.
+
+        Returns
+        -------
+        bool
+            True when there is work to check, or git could not say.
+        """
+        span = (commit, "--not", baseline, "--")
+        commits = self._git(repo, "log", "--no-merges", "--format=%H %s", *span)
+        settled = self._git(
+            repo,
+            "log",
+            "--merges",
+            "--diff-merges=combined",
+            "--name-only",
+            "--format=",
+            *span,
+        )
+        if commits.returncode != 0 or settled.returncode != 0 or settled.stdout.strip():
+            return True
+        return any(
+            not subject.startswith(LANDING_SUBJECT)
+            or not self.is_ancestor(repo, sha, MAIN)
+            for sha, _, subject in (
+                line.partition(" ") for line in commits.stdout.splitlines()
+            )
         )
 
     def add_worktree(self, repo: Path, where: Path, commit: str) -> None:
@@ -430,7 +488,7 @@ def check_work(
     Returns
     -------
     Verdict
-        Passed only when the commit is the builder's own work since its
+        Passed only when the commit holds the builder's own work since its
         baseline and every command exited 0.
     """
     git = git if git is not None else RealGit()
@@ -446,13 +504,7 @@ def check_work(
     if plan.baseline is not None:
         baseline = git.resolve(repo, plan.baseline) or plan.baseline
         if baseline == commit:
-            return Verdict(
-                False,
-                commit,
-                plan.baseline,
-                (),
-                ("no commits since the claim's baseline; there is no work to check",),
-            )
+            return Verdict(False, commit, plan.baseline, (), (NO_WORK,))
         if not git.is_ancestor(repo, baseline, commit):
             return Verdict(
                 False,
@@ -464,6 +516,8 @@ def check_work(
                     f"baseline {baseline}",
                 ),
             )
+        if not git.has_own_work(repo, baseline, commit):
+            return Verdict(False, commit, plan.baseline, (), (NO_WORK,))
     where = Path(tempfile.mkdtemp(prefix=f"verify-{plan.card_id or 'card'}-"))
     checks: List[CheckResult] = []
     try:

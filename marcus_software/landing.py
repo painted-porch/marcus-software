@@ -52,6 +52,8 @@ ATTEMPTS = 12
 PATIENCE = 6
 #: Seconds between tries.
 RETRY_SECONDS = 0.5
+#: How the subject of every landing commit starts, the kernel's old ones too.
+LANDING_SUBJECT = "Land task "
 #: Where a card's rejected attempts are kept, so a later landing finds them.
 REJECTED_REFS = "refs/marcus/rejected"
 #: The range line a landing commit carries, the kernel's and this module's.
@@ -249,7 +251,7 @@ class GitLanding:
         if not changed:
             return Landing("no_changes", main), "", []
         message = (
-            f"Land task {card} (checked by {self.agent_id})\n\n"
+            f"{LANDING_SUBJECT}{card} (checked by {self.agent_id})\n\n"
             f"Range {ranges[-1][0][:12]}..{commit[:12]}, {len(changed)} file(s).\n"
         )
         new = self._git(
@@ -434,7 +436,7 @@ class GitLanding:
         bool
             True when the work has been landed.
         """
-        subject = f"Land task {card} "
+        subject = f"{LANDING_SUBJECT}{card} "
         log = self._git(
             "log", "--fixed-strings", f"--grep={subject}", "--format=%B%x00", main, "--"
         )
