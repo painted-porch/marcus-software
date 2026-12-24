@@ -76,13 +76,16 @@ COMMAND_TIMEOUT = 900.0
 OUTPUT_TAIL = 2000
 #: The defect kind a failed check reports with the redo.
 DEFECT_TYPE = "implementation_gap"
+#: Where the launcher names the commit each card starts from (marcus#971), as
+#: ``<branch>/<chore>`` under this.
+START_REFS = "refs/marcus/start"
 #: Where the launcher keeps files a session left uncommitted when its card
 #: ended (marcus#970): one commit per card, on the commit the session was at.
 LEFTOVER_REFS = "refs/marcus/leftover"
 #: Why a card whose builder committed nothing fails. The kernel closes such a
 #: card like any other from contract 2.14.0, so this is where it is caught.
 NO_WORK = (
-    "no commits of the builder's own since the claim's baseline, so there is no "
+    "no commits of the builder's own since the card started, so there is no "
     "work to check. If the builder left its files uncommitted, the launcher kept "
     f"them: `git for-each-ref --sort=-creatordate {LEFTOVER_REFS}` lists them, and "
     "`git cherry-pick` brings one back"
@@ -122,15 +125,20 @@ class Plan:
     commit : str
         The builder's commit, or its branch when it named no commit.
     baseline : Optional[str]
-        The commit the builder's claim started from, when the kernel sent one.
+        The commit the builder's claim started from, when the kernel sent
+        one. It is used only when the launcher recorded no start (marcus#971).
     commands : Tuple[str, ...]
         The verification commands, in order.
+    branch : str
+        The branch the builder named, on which its card's start is recorded;
+        empty when it named none.
     """
 
     card_id: str
     commit: str
     baseline: Optional[str]
     commands: Tuple[str, ...]
+    branch: str = ""
 
 
 @dataclass(frozen=True)
@@ -232,7 +240,8 @@ def plan_for(task: Dict[str, Any]) -> Plan:
             f"the card's inputs carry no {COMMANDS_KEY} list of commands; they are "
             "written on the verify card when the board is set up"
         )
-    commit = inputs.get("commit") or inputs.get("branch")
+    branch = inputs.get("branch")
+    commit = inputs.get("commit") or branch
     if not isinstance(commit, str) or not commit.strip():
         raise PlanError(
             "the card's inputs name no commit or branch to check; the builder's "
@@ -271,6 +280,7 @@ def plan_for(task: Dict[str, Any]) -> Plan:
         commit.strip(),
         baseline,
         tuple(c.strip() for c in commands),
+        branch.strip() if isinstance(branch, str) else "",
     )
 
 
@@ -285,6 +295,12 @@ class Git(Protocol):
 
     def has_own_work(self, repo: Path, baseline: str, commit: str) -> bool:
         """Say whether the builder committed anything itself since ``baseline``."""
+
+    def recorded_start(self, repo: Path, commit: str, branch: str) -> Optional[str]:
+        """Return where the launcher says this work's card started, or None."""
+
+    def left_main_at(self, repo: Path, commit: str) -> Optional[str]:
+        """Return the last commit the work shares with ``main``, or None."""
 
     def add_worktree(self, repo: Path, where: Path, commit: str) -> None:
         """Check ``commit`` out, detached, at ``where``."""
@@ -357,6 +373,73 @@ class RealGit:
             # file both sides changed as well, so it errs towards "work".
             settled = self._git(repo, *merges, "--diff-merges=combined", *span)
         return settled.returncode != 0 or bool(settled.stdout.strip())
+
+    def recorded_start(self, repo: Path, commit: str, branch: str) -> Optional[str]:
+        """
+        Return where the launcher says this work's card started, or None.
+
+        A session keeps one branch for all its cards and each card starts
+        where the script put the branch, so of the branch's starts the work
+        descends from, its own is the one that descends from all the others.
+
+        When the builder named no branch with a start, every branch's starts
+        are looked at. Another session's start is in this work's history only
+        because the builder took ``main`` in, so it is on ``main``. This
+        session's own is not, unless its branch held nothing of its own then,
+        and in that case nothing of its own is before it. So starts that are
+        not on ``main`` come first (Codex P2 on #12).
+
+        Parameters
+        ----------
+        repo : Path
+            The project's git repository.
+        commit : str
+            The commit the builder reported.
+        branch : str
+            The branch it named, or an empty string.
+
+        Returns
+        -------
+        Optional[str]
+            The start's commit id; None too when the starts do not lie in one
+            line, so that which of them is the card's cannot be told.
+        """
+        for folder in ([f"{START_REFS}/{branch}/"] if branch else []) + [START_REFS]:
+            listed = self._git(
+                repo,
+                "for-each-ref",
+                f"--merged={commit}",
+                "--format=%(objectname)",
+                folder,
+            )
+            found = listed.stdout.split() if listed.returncode == 0 else []
+            own = [start for start in found if not self.is_ancestor(repo, start, MAIN)]
+            starts = own or found
+            for start in starts:
+                if all(self.is_ancestor(repo, other, start) for other in starts):
+                    return start
+        return None
+
+    def left_main_at(self, repo: Path, commit: str) -> Optional[str]:
+        """
+        Return the last commit the work shares with ``main``, or None.
+
+        Parameters
+        ----------
+        repo : Path
+            The project's git repository.
+        commit : str
+            The commit the builder reported.
+
+        Returns
+        -------
+        Optional[str]
+            None when there is none, and when the work is on ``main`` itself:
+            all of it is shared then, so that says nothing about its start.
+        """
+        done = self._git(repo, "merge-base", MAIN, commit)
+        shared = done.stdout.strip()
+        return shared if done.returncode == 0 and shared != commit else None
 
     def add_worktree(self, repo: Path, where: Path, commit: str) -> None:
         """Check ``commit`` out, detached, at ``where``."""
@@ -486,7 +569,9 @@ def check_work(
     -------
     Verdict
         Passed only when the commit holds the builder's own work since its
-        baseline and every command exited 0.
+        card started and every command exited 0. Its baseline is that start:
+        the launcher's record of it, else the kernel's (on a kernel that
+        still sends one), else where the work left ``main``.
     """
     git = git if git is not None else RealGit()
     commit = git.resolve(repo, plan.commit)
@@ -498,15 +583,19 @@ def check_work(
             (),
             (f"the repository has no commit {plan.commit!r}",),
         )
-    if plan.baseline is not None:
+    baseline = git.recorded_start(repo, commit, plan.branch)
+    if baseline is None and plan.baseline is not None:
         baseline = git.resolve(repo, plan.baseline) or plan.baseline
+    if baseline is None:
+        baseline = git.left_main_at(repo, commit)
+    if baseline is not None:
         if baseline == commit:
-            return Verdict(False, commit, plan.baseline, (), (NO_WORK,))
+            return Verdict(False, commit, baseline, (), (NO_WORK,))
         if not git.is_ancestor(repo, baseline, commit):
             return Verdict(
                 False,
                 commit,
-                plan.baseline,
+                baseline,
                 (),
                 (
                     f"commit {commit} does not descend from the claim's "
@@ -514,7 +603,7 @@ def check_work(
                 ),
             )
         if not git.has_own_work(repo, baseline, commit):
-            return Verdict(False, commit, plan.baseline, (), (NO_WORK,))
+            return Verdict(False, commit, baseline, (), (NO_WORK,))
     where = Path(tempfile.mkdtemp(prefix=f"verify-{plan.card_id or 'card'}-"))
     checks: List[CheckResult] = []
     try:
@@ -524,7 +613,7 @@ def check_work(
             return Verdict(
                 False,
                 commit,
-                plan.baseline,
+                baseline,
                 (),
                 (f"could not check {commit} out: {error}",),
             )
@@ -535,7 +624,7 @@ def check_work(
     failed = tuple(
         f"{c.command!r} exited {c.exit_code}" for c in checks if c.exit_code != 0
     )
-    return Verdict(not failed, commit, plan.baseline, tuple(checks), failed)
+    return Verdict(not failed, commit, baseline, tuple(checks), failed)
 
 
 def named_card_of(task: Dict[str, Any]) -> Optional[str]:
@@ -721,14 +810,14 @@ class Verifier:
         verdict = self.check(self.repo, plan)
         card = implement_card_of(task) or str(card_id)
         if not verdict.passed:
-            self.lander.remember_rejected(card, plan.baseline, verdict.commit)
+            self.lander.remember_rejected(card, verdict.baseline, verdict.commit)
             return self._send_back(task, card_id, list(verdict.reasons), verdict)
         # Before the close, never after: the close opens the cards that build
         # on this work, and they start from main (marcus#968).
-        landing = self.lander.land(card, plan.baseline, verdict.commit)
+        landing = self.lander.land(card, verdict.baseline, verdict.commit)
         evidence = {**verdict.to_evidence(), "landing": landing.to_evidence()}
         if landing.status == "conflict":
-            self.lander.remember_rejected(card, plan.baseline, verdict.commit)
+            self.lander.remember_rejected(card, verdict.baseline, verdict.commit)
             return self._send_back(
                 task,
                 card_id,

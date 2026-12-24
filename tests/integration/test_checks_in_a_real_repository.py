@@ -267,3 +267,152 @@ class TestWhoseWorkItIs:
         root, _, head = repo
 
         assert check_work(root, Plan("y", head, None, ())).passed
+
+
+class TestWhereTheWorkStarts:
+    """The verifier finds the start itself, from the launcher's record (marcus#971).
+
+    The kernel used to send it. The session script now names the commit each
+    card starts from, ``refs/marcus/start/<branch>/<chore>``.
+    """
+
+    BRANCH = "marcus/builder"
+
+    def _start(self, root: Path, chore: int, branch: str = BRANCH) -> str:
+        """
+        Start a card on main's files and name the commit, as the launcher does.
+
+        A branch with commits of its own gets a new one for the start, so no
+        start is ever a commit some card reported.
+        """
+        _git(root, "checkout", "-q", branch)
+        if _git(root, "rev-list", branch, "--not", "main"):
+            fresh = _git(
+                root,
+                "commit-tree",
+                "main^{tree}",
+                "-p",
+                branch,
+                "-p",
+                "main",
+                "-m",
+                "Start the next card from main",
+            )
+            _git(root, "reset", "-q", "--hard", fresh)
+        _git(root, "update-ref", f"refs/marcus/start/{branch}/{chore}", branch)
+        return _git(root, "rev-parse", branch)
+
+    def _commit(self, root: Path, branch: str, name: str) -> str:
+        _git(root, "checkout", "-q", branch)
+        (root / name).write_text(f"{name}\n")
+        _git(root, "add", name)
+        _git(root, "commit", "-q", "-m", name)
+        return _git(root, "rev-parse", "HEAD")
+
+    def _two_cards(self, root: Path) -> Tuple[str, str, str]:
+        """One branch, two cards; returns the second start and both commits."""
+        _git(root, "branch", "-f", self.BRANCH, "main")
+        self._start(root, 1)
+        first = self._commit(root, self.BRANCH, "first.py")
+        second_start = self._start(root, 2)
+        second = self._commit(root, self.BRANCH, "second.py")
+        return second_start, first, second
+
+    def test_the_latest_start_the_work_descends_from_is_the_cards_own(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """The first card's commit is not measured from the second card's start."""
+        root, start, _ = repo
+        second_start, first, second = self._two_cards(root)
+
+        found = [
+            check_work(root, Plan("y", commit, None, (), branch=self.BRANCH)).baseline
+            for commit in (first, second)
+        ]
+
+        assert found == [start, second_start]
+
+    def test_a_start_wins_over_the_kernels_baseline(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """On a kernel that still sends one, the launcher's record is used."""
+        root, start, _ = repo
+        second_start, _, second = self._two_cards(root)
+
+        verdict = check_work(root, Plan("y", second, start, (), branch=self.BRANCH))
+
+        assert verdict.baseline == second_start
+
+    def test_a_builder_that_committed_nothing_is_caught_without_the_kernel(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """An earlier card's commit on the branch does not stand in for work."""
+        root, _, _ = repo
+        self._two_cards(root)
+        third_start = self._start(root, 3)
+        _git(root, "checkout", "-q", "main")
+
+        verdict = check_work(root, Plan("y", third_start, None, (), branch=self.BRANCH))
+
+        assert (verdict.passed, "no commits" in verdict.reasons[0]) == (False, True)
+
+    def test_another_builders_start_is_not_used(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """Two builders, one repository: each card is measured on its own branch."""
+        root, start, _ = repo
+        _git(root, "branch", "-f", self.BRANCH, "main")
+        self._start(root, 1)
+        mine = self._commit(root, self.BRANCH, "mine.py")
+        _git(root, "update-ref", "refs/marcus/start/marcus/other/7", mine)
+        done = self._commit(root, self.BRANCH, "more.py")
+
+        verdict = check_work(root, Plan("y", done, None, (), branch=self.BRANCH))
+
+        assert verdict.baseline == start
+
+    @pytest.mark.parametrize("other", ["marcus/aaa", "marcus/zzz"])
+    def test_without_a_branch_another_builders_start_is_not_taken_for_it(
+        self, repo: Tuple[Path, str, str], other: str
+    ) -> None:
+        """
+        The builder names only its commit (Codex P2 on #12).
+
+        Its second card started afresh after unfinished work, then it took in
+        a main on which another builder's card started. Both starts are in
+        its history and neither comes before the other; whichever name sorts
+        first must not decide. It wrote nothing, so its card must fail.
+        """
+        root, _, _ = repo
+        self._two_cards(root)
+        own_start = self._start(root, 3)
+        self._commit(root, "main", "landed.py")
+        _git(root, "commit", "-q", "--amend", "-m", "Land task z (checked by v)")
+        landed = _git(root, "rev-parse", "main")
+        _git(root, "update-ref", f"refs/marcus/start/{other}/1", landed)
+        _git(root, "checkout", "-q", self.BRANCH)
+        _git(root, "merge", "-q", "--no-edit", "main")
+        idle = _git(root, "rev-parse", "HEAD")
+
+        verdict = check_work(root, Plan("y", idle, None, ()))
+
+        assert (verdict.passed, verdict.baseline) == (False, own_start)
+
+    def test_with_no_start_it_is_where_the_work_left_main(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """No launcher and no kernel record: the last commit shared with main."""
+        root, start, head = repo
+
+        assert check_work(root, Plan("y", head, None, (CHECK,))).baseline == start
+
+    def test_work_on_main_itself_has_no_known_start(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """All of it is shared with main, so nothing can be said about it."""
+        root, _, _ = repo
+        direct = self._commit(root, "main", "direct.py")
+
+        verdict = check_work(root, Plan("y", direct, None, (), branch="main"))
+
+        assert (verdict.passed, verdict.baseline) == (True, None)
