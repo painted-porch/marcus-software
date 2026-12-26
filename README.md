@@ -28,6 +28,7 @@ It holds the frame the moved code has to fit (one module that talks to the kerne
 | The reader of a Claude Code session log, and the parsers it uses | `marcus_software/transcript_reader.py`, `marcus_software/worker_intent.py` |
 | The verifier, which claims "verify" and "verify-product" cards, passes good work and sends failed work back | `marcus_software/verifier.py` |
 | The landing, which puts checked work on `main` | `marcus_software/landing.py` |
+| The small parts of the review of a builder's code: what it finds, which cards it covers, and whether a builder came back with the same faults. Copied from the kernel; **nothing uses them yet** | `marcus_software/validation/` |
 
 What arrives, in the order the kernel's plan gives it:
 
