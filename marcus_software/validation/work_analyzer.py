@@ -408,7 +408,8 @@ class WorkAnalyzer:
                     passed=False,
                     issues=runtime_result.issues + llm_result.issues,
                     ai_reasoning=(
-                        f"Runtime tests FAILED: " f"{runtime_result.ai_reasoning[:300]}"
+                        f"Runtime tests FAILED: "
+                        f"{runtime_result.ai_reasoning[-300:]}"
                     ),
                     validation_time=datetime.utcnow(),
                 )
@@ -1020,16 +1021,8 @@ class WorkAnalyzer:
             return f"npx jest {files_arg}"
 
         elif project_type["type"] == "python":
-            # Detect Python test framework
-            # Check for pytest.ini, pyproject.toml [tool.pytest], or tox.ini
-            if (project_root / "pytest.ini").exists() or (
-                project_root / "pyproject.toml"
-            ).exists():
-                return f"pytest {files_arg}"
-            # Check for unittest
-            elif (project_root / "setup.py").exists():
-                return f"python -m unittest {files_arg}"
-            # Default to pytest
+            # pytest runs unittest's classes too, and unittest passes over
+            # pytest's functions without a word.
             return f"pytest {files_arg}"
 
         elif project_type["type"] == "java":

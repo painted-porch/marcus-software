@@ -232,3 +232,32 @@ class TestTheWholeReview:
             passed,
             passed,
         ), result.ai_reasoning
+
+    def test_a_pytest_function_is_run_in_a_project_with_a_setup_py(
+        self,
+        repo: Path,
+        builder: Path,
+        seen: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """How a project is packaged does not say how it is tested.
+
+        ``unittest`` would run the class, skip the function, and pass.
+        """
+        commit(builder, "setup.py", "from setuptools import setup\n\nsetup()\n")
+        commit(
+            builder,
+            "test_calc.py",
+            "import unittest\n\n\nclass Old(unittest.TestCase):\n"
+            "    def test_fine(self): ...\n\n\ndef test_new():\n    assert False\n",
+        )
+        monkeypatch.setenv("ANSWER", "VALIDATION RESULT: PASS")
+
+        result = WorkAnalyzer(ClaudeCode()).validate_implementation_task(
+            CARD, checked_out(repo, builder)
+        )
+
+        assert (result.passed, "1 failed, 1 passed" in result.ai_reasoning) == (
+            False,
+            True,
+        )
