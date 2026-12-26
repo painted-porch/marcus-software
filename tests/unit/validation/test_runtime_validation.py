@@ -274,6 +274,45 @@ class TestRuntimeValidation:
 
         assert found == ([name] if is_test else [])
 
+    @pytest.mark.parametrize(
+        ("source", "test", "goes_with_it"),
+        [
+            ("calc.py", "test_calc.py", True),
+            ("calc.py", "calc_test.py", True),
+            ("calc.py", "tests/test_calc.py", True),
+            ("calc.py", "implementation/tests/calc_test.py", True),
+            ("app/models/user.py", "app/models/user_test.py", True),
+            ("app/models/user.py", "app/models/tests/test_user.py", True),
+            ("app/models/user.py", "tests/models/test_user.py", True),
+            ("app/models/user.py", "tests/app/models/test_user.py", True),
+            ("app/models/user.py", "tests/unit/models/test_user.py", True),
+            ("app/models/user.py", "tests/views/test_user.py", False),
+            ("app/models/user.py", "app/views/test_user.py", False),
+            ("src/cart.tsx", "src/cart.spec.tsx", True),
+            ("src/cart.ts", "src/__tests__/cart.test.js", True),
+            ("src/cart.ts", "src/__tests__/cart.ts", True),
+            ("src/cart.ts", "__tests__/cart.test.ts", True),
+            ("app/shop/page.tsx", "app/admin/page.test.tsx", False),
+            ("calc.py", "tests/calc.test.js", False),
+            ("calc.py", "node_modules/x/test_calc.py", False),
+            ("calc.py", "tests/test_calculator.py", False),
+        ],
+    )
+    def test_which_tests_go_with_a_file(
+        self,
+        analyzer: WorkAnalyzer,
+        tmp_path: Path,
+        source: str,
+        test: str,
+        goes_with_it: bool,
+    ) -> None:
+        """Same name, same language, and in the place that matches."""
+        self._file(tmp_path, test)
+
+        found = analyzer._discover_task_tests([self._file(tmp_path, source)], tmp_path)
+
+        assert found == ([test] if goes_with_it else [])
+
     @pytest.mark.parametrize("failing", ["pytest", "npx jest", None])
     def test_both_halves_of_a_project_are_tested(
         self, mock_task: Mock, tmp_path: Path, failing: str | None
@@ -330,7 +369,7 @@ class TestRuntimeValidation:
     @staticmethod
     def _file(root: Path, name: str) -> SourceFile:
         """A file on the disk, as the reviewer has read it."""
-        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("x")
         return SourceFile(
             path=str(root / name),

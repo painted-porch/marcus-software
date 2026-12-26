@@ -77,8 +77,41 @@ _TEST_FILE = re.compile(
     r"(^|/)(test_[^/]*|[^/]*_test)\.py$|\.(test|spec)\.[jt]sx?$"
     r"|(^|/)__tests__/.*\.[jt]sx?$"
 )
+#: What makes the name of a test out of the name of what it tests.
+_TEST_NAME = re.compile(r"^test_|_test$|\.(test|spec)$")
+#: Folders that say "tests here" and nothing about the source.
+_TEST_FOLDERS = frozenset(
+    {"tests", "test", "__tests__", "spec", "unit", "implementation"}
+)
 #: The line number the prompt prints before each line of a file.
 _LINE_NUMBER = re.compile(r"^\s*\d+:\s")
+
+
+def _goes_with(test: Path, source: Path) -> bool:
+    """Say whether a test is about a source file, by their names and places.
+
+    Parameters
+    ----------
+    test : Path
+        A test, by its path in the project.
+    source : Path
+        A changed file, by its path in the project.
+
+    Returns
+    -------
+    bool
+        True for the test itself, and for ``tests/models/test_user.py`` with
+        ``app/models/user.py``; not for ``tests/views/test_user.py``.
+    """
+    if test == source:
+        return True
+    if (test.suffix == ".py") != (source.suffix == ".py"):
+        return False
+    if _TEST_NAME.sub("", test.stem) != source.stem:
+        return False
+    place = [part for part in test.parent.parts if part not in _TEST_FOLDERS]
+    home = [part for part in source.parent.parts if part not in _TEST_FOLDERS]
+    return home[len(home) - len(place) :] == place
 
 
 class Reviewer(Protocol):
@@ -783,141 +816,32 @@ class WorkAnalyzer:
     def _discover_task_tests(
         self, source_files: list[SourceFile], project_root: Path
     ) -> list[str]:
-        """Find test files related to source files using hybrid strategy.
+        """Find the tests that go with the files a builder changed.
 
-        Strategy:
-        1. Take the tests among the files themselves
-        2. Look for co-located tests (fast, specific)
-        3. Search common test directories (comprehensive)
-        4. Use naming patterns to match tests to source files
+        A test the builder wrote or changed is about this card, whatever it is
+        named after. Any other test goes with a changed file when it has that
+        file's name, is in the same language, and is in the place that matches:
+        beside it, or in a folder of tests laid out like the source.
 
         Parameters
         ----------
         source_files : list[SourceFile]
-            Source files from task
+            The files the builder changed.
         project_root : Path
-            Project root directory
+            The project.
 
         Returns
         -------
         list[str]
-            Test file paths
+            The tests, by their path in the project.
         """
-        # A test the builder wrote or changed is about this card, whatever it
-        # is named after (Codex P2 on marcus-software#14).
-        test_files: set[str] = {
-            source_file.relative_path
-            for source_file in source_files
-            if _TEST_FILE.search(source_file.relative_path)
-        }
-
-        # PHASE 1: Co-located tests (original approach - still valuable)
-        for source_file in source_files:
-            file_path = Path(source_file.path)
-
-            # Co-located test patterns
-            colocated_patterns = [
-                # JavaScript/TypeScript (same directory)
-                file_path.with_suffix(".test.js"),
-                file_path.with_suffix(".spec.js"),
-                file_path.with_suffix(".test.ts"),
-                file_path.with_suffix(".spec.ts"),
-                file_path.with_suffix(".test.jsx"),
-                file_path.with_suffix(".test.tsx"),
-                # Python (same directory)
-                file_path.with_name(f"test_{file_path.stem}.py"),
-                # React __tests__ convention
-                file_path.parent / "__tests__" / f"{file_path.stem}.test.js",
-                file_path.parent / "__tests__" / f"{file_path.stem}.test.tsx",
-            ]
-
-            for pattern in colocated_patterns:
-                if pattern.exists():
-                    try:
-                        test_files.add(str(pattern.relative_to(project_root)))
-                    except ValueError:
-                        # Pattern not relative to project_root - skip
-                        pass
-
-        # PHASE 2: Common test directories (comprehensive search)
-        # Search standard test directory locations
-        common_test_dirs = [
-            project_root / "tests",  # Python standard
-            project_root / "test",  # Alternative
-            project_root / "__tests__",  # Jest standard
-            project_root / "spec",  # RSpec/Jasmine style
-            project_root / "implementation" / "tests",  # Marcus structure
+        changed = [Path(source_file.relative_path) for source_file in source_files]
+        return [
+            name
+            for name in self._collect_file_manifest(str(project_root))
+            if _TEST_FILE.search(name)
+            and any(_goes_with(Path(name), source) for source in changed)
         ]
-
-        for test_dir in common_test_dirs:
-            if not test_dir.exists():
-                continue
-
-            # Find all test files in this directory
-            for source_file in source_files:
-                source_path = Path(source_file.path)
-                source_name = source_path.stem  # e.g., "calculator"
-                source_ext = source_path.suffix  # e.g., ".py"
-
-                # Python test naming patterns
-                if source_ext == ".py":
-                    # Look for test_<name>.py in test directory
-                    test_patterns = [
-                        test_dir / f"test_{source_name}.py",
-                        test_dir / f"{source_name}_test.py",
-                    ]
-
-                    # Also check subdirectories that mirror source structure
-                    # e.g., app/models/user.py -> tests/models/test_user.py
-                    try:
-                        rel_to_project = source_path.relative_to(project_root)
-                        source_parent = rel_to_project.parent
-
-                        # Try different mirroring strategies:
-                        # 1. Full path: app/models/ -> tests/app/models/
-                        # 2. Skip root: app/models/ -> tests/models/
-                        # 3. Each subdirectory level
-                        parts = source_parent.parts
-                        for i in range(len(parts)):
-                            # Try each suffix of the path
-                            # e.g., for app/models: try models, then app/models
-                            subpath = Path(*parts[i:]) if i < len(parts) else Path()
-                            mirrored_test_dir = test_dir / subpath
-                            if mirrored_test_dir.exists():
-                                test_patterns.extend(
-                                    [
-                                        mirrored_test_dir / f"test_{source_name}.py",
-                                        mirrored_test_dir / f"{source_name}_test.py",
-                                    ]
-                                )
-                    except ValueError:
-                        pass  # source_path not relative to project_root
-
-                    for pattern in test_patterns:
-                        if pattern.exists():
-                            try:
-                                test_files.add(str(pattern.relative_to(project_root)))
-                            except ValueError:
-                                pass
-
-                # JavaScript/TypeScript test naming patterns
-                elif source_ext in {".js", ".jsx", ".ts", ".tsx"}:
-                    test_patterns = [
-                        test_dir / f"{source_name}.test.js",
-                        test_dir / f"{source_name}.spec.js",
-                        test_dir / f"{source_name}.test.ts",
-                        test_dir / f"{source_name}.spec.ts",
-                        test_dir / f"{source_name}.test.tsx",
-                    ]
-
-                    for pattern in test_patterns:
-                        if pattern.exists():
-                            try:
-                                test_files.add(str(pattern.relative_to(project_root)))
-                            except ValueError:
-                                pass
-
-        return sorted(test_files)
 
     def _build_test_command(
         self, language: str, test_files: list[str], project_root: Path
