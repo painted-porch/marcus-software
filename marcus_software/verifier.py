@@ -34,17 +34,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
-import signal
 import subprocess  # nosec B404 - the verifier runs git and the card's commands
 import sys
 import tempfile
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
+from marcus_software.commands import CheckResult, Runner, run_command
 from marcus_software.landing import LANDING_SUBJECT, MAIN, GitLanding, Lander
 
 #: The check that follows a builder's implement card.
@@ -72,8 +70,6 @@ COMMANDS_KEY = "verification_commands"
 BASELINE_PREFIX = "baseline_commit."
 #: Seconds one command may run.
 COMMAND_TIMEOUT = 900.0
-#: Characters of a command's output kept in the evidence.
-OUTPUT_TAIL = 2000
 #: The defect kind a failed check reports with the redo.
 DEFECT_TYPE = "implementation_gap"
 #: Where the launcher names the commit each card starts from (marcus#971), as
@@ -139,38 +135,6 @@ class Plan:
     baseline: Optional[str]
     commands: Tuple[str, ...]
     branch: str = ""
-
-
-@dataclass(frozen=True)
-class CheckResult:
-    """
-    One command's run.
-
-    Parameters
-    ----------
-    command : str
-        The command as written on the card.
-    exit_code : int
-        Its exit status; -1 when it timed out or could not start.
-    seconds : float
-        How long it ran.
-    output_tail : str
-        The end of what it printed, stdout and stderr together.
-    """
-
-    command: str
-    exit_code: int
-    seconds: float
-    output_tail: str
-
-    def to_evidence(self) -> Dict[str, Any]:
-        """Return the check as one entry of the close's ``checks``."""
-        return {
-            "command": self.command,
-            "exit_code": self.exit_code,
-            "seconds": round(self.seconds, 3),
-            "output_tail": self.output_tail,
-        }
 
 
 @dataclass(frozen=True)
@@ -452,93 +416,6 @@ class RealGit:
         self._git(repo, "worktree", "remove", "--force", str(where))
         shutil.rmtree(where, ignore_errors=True)
         self._git(repo, "worktree", "prune")
-
-
-def run_command(command: str, cwd: Path, timeout: float) -> CheckResult:
-    """
-    Run one verification command in ``cwd`` through the shell.
-
-    The command is written on the verify card when the board is set up, as a
-    shell command line, so it is run as one. It runs in a process group of its
-    own, and that whole group is stopped when the command ends or times out,
-    so no process it started outlives the check or the worktree (Codex P2 on
-    marcus-software#5). Its output is read as bytes and decoded with
-    replacement characters, so output the encoding cannot read is kept, not
-    fatal.
-
-    Parameters
-    ----------
-    command : str
-        The command line.
-    cwd : Path
-        The worktree it runs in.
-    timeout : float
-        Seconds before it is stopped.
-
-    Returns
-    -------
-    CheckResult
-        Its exit status (-1 when it timed out or could not start), time and
-        output tail.
-    """
-    started = time.monotonic()
-    try:
-        process = subprocess.Popen(  # nosec B602 - the card's own setup-written command
-            command,
-            shell=True,
-            cwd=str(cwd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    except OSError as error:
-        return CheckResult(
-            command, -1, time.monotonic() - started, f"[could not start: {error}]"
-        )
-    try:
-        captured, _ = process.communicate(timeout=timeout)
-        code = process.returncode
-        output = _text(captured)
-    except subprocess.TimeoutExpired:
-        _stop_group(process)
-        captured = _drain(process)
-        code = -1
-        output = _text(captured) + f"\n[stopped after {timeout:g} s]"
-    finally:
-        _stop_group(process)
-    elapsed = time.monotonic() - started
-    return CheckResult(command, code, elapsed, output[-OUTPUT_TAIL:])
-
-
-def _stop_group(process: "subprocess.Popen[bytes]") -> None:
-    """Kill every process in the command's group; a group already gone is fine."""
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
-def _drain(process: "subprocess.Popen[bytes]") -> bytes:
-    """Read what a stopped command printed, and reap it."""
-    try:
-        captured, _ = process.communicate(timeout=10)
-        return captured or b""
-    except subprocess.TimeoutExpired:
-        # A process that left the group still holds the pipe; give up on it.
-        process.kill()
-        return b""
-
-
-def _text(value: Any) -> str:
-    """Return captured output as text, whether it came back as bytes or str."""
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode(errors="replace")
-    return str(value)
-
-
-Runner = Callable[[str, Path, float], CheckResult]
 
 
 def check_work(
