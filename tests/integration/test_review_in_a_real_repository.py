@@ -196,3 +196,39 @@ class TestTheWholeReview:
         )
 
         assert result.passed is passed, result.ai_reasoning
+
+    @pytest.mark.parametrize(
+        "test_file",
+        ["tests/test_acceptance.py", "feature area/(new)/test_calc.py"],
+        ids=["named after no source file", "spaces and brackets in the path"],
+    )
+    @pytest.mark.parametrize(("body", "passed"), [("a - b", False), ("a + b", True)])
+    def test_a_test_the_builder_wrote_is_run(
+        self,
+        repo: Path,
+        builder: Path,
+        seen: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        test_file: str,
+        body: str,
+        passed: bool,
+    ) -> None:
+        """Whatever it is called and wherever it is."""
+        (builder / test_file).parent.mkdir(parents=True)
+        commit(builder, "pyproject.toml", "[tool.pytest.ini_options]\npythonpath='.'\n")
+        commit(builder, "calc.py", f"def add(a, b):\n    return {body}\n")
+        commit(
+            builder,
+            test_file,
+            "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        )
+        monkeypatch.setenv("ANSWER", "VALIDATION RESULT: PASS")
+
+        result = WorkAnalyzer(ClaudeCode()).validate_implementation_task(
+            CARD, checked_out(repo, builder)
+        )
+
+        assert (result.passed, "tests passed" in result.ai_reasoning) == (
+            passed,
+            passed,
+        ), result.ai_reasoning

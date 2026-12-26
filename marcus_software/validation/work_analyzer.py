@@ -25,13 +25,16 @@ either: it read a field that ``get_task_context`` does not have.
 The tests run through :func:`marcus_software.commands.run_command`, so a run
 that takes too long is stopped with every process it started; the kernel left
 it running. The end of what the tests print is read for the reason of a failure,
-where their summary is; the kernel read the beginning.
+where their summary is; the kernel read the beginning. And a test the builder
+wrote is run whatever it is called, where the kernel looked only for tests named
+after a source file.
 """
 
 import json
 import logging
 import os
 import re
+import shlex
 import subprocess  # nosec B404 - git, and the project's own tests
 import time
 from dataclasses import dataclass
@@ -64,6 +67,11 @@ _RESULT_LINE = re.compile(r"VALIDATION RESULT:\W*(PASS|FAIL)", re.IGNORECASE)
 _NEXT_CRITERION = re.compile(r"[#*\s]*(✅|criterion \d+\b|validation result)", re.I)
 #: A line of a quote that holds no code: a fence, or something left out.
 _NO_CODE = re.compile(r"`{3}\w*|\W*(\.\.\.|…)\W*")
+#: A file of tests, by the names pytest and the JavaScript runners go by.
+_TEST_FILE = re.compile(
+    r"(^|/)(test_[^/]*|[^/]*_test)\.py$|\.(test|spec)\.[jt]sx?$"
+    r"|(^|/)__tests__/.*\.[jt]sx?$"
+)
 #: The line number the prompt prints before each line of a file.
 _LINE_NUMBER = re.compile(r"^\s*\d+:\s")
 
@@ -736,7 +744,14 @@ class WorkAnalyzer:
             )
 
         # Find test files related to task's source files
-        test_files = self._discover_task_tests(evidence.source_files, project_root)
+        # A card can change both halves of a project, and a runner stops at a
+        # file it cannot read.
+        python = project_type["type"] == "python"
+        test_files = [
+            name
+            for name in self._discover_task_tests(evidence.source_files, project_root)
+            if name.endswith(".py") == python
+        ]
         if not test_files:
             # No tests for this task - skip runtime validation.
             # executed=False: test files may exist elsewhere but none
@@ -817,9 +832,10 @@ class WorkAnalyzer:
         """Find test files related to source files using hybrid strategy.
 
         Strategy:
-        1. Look for co-located tests (fast, specific)
-        2. Search common test directories (comprehensive)
-        3. Use naming patterns to match tests to source files
+        1. Take the tests among the files themselves
+        2. Look for co-located tests (fast, specific)
+        3. Search common test directories (comprehensive)
+        4. Use naming patterns to match tests to source files
 
         Parameters
         ----------
@@ -833,7 +849,13 @@ class WorkAnalyzer:
         list[str]
             Test file paths
         """
-        test_files: set[str] = set()  # Use set to avoid duplicates
+        # A test the builder wrote or changed is about this card, whatever it
+        # is named after (Codex P2 on marcus-software#14).
+        test_files: set[str] = {
+            source_file.relative_path
+            for source_file in source_files
+            if _TEST_FILE.search(source_file.relative_path)
+        }
 
         # PHASE 1: Co-located tests (original approach - still valuable)
         for source_file in source_files:
@@ -941,7 +963,7 @@ class WorkAnalyzer:
                             except ValueError:
                                 pass
 
-        return list(test_files)
+        return sorted(test_files)
 
     def _build_test_command(
         self, project_type: dict[str, str], test_files: list[str], project_root: Path
@@ -964,7 +986,8 @@ class WorkAnalyzer:
         str
             Test command to execute
         """
-        files_arg = " ".join(test_files)
+        # The command goes through a shell, and a path can hold a space.
+        files_arg = " ".join(shlex.quote(name) for name in test_files)
 
         if project_type["type"] == "nodejs":
             # Read test script from package.json

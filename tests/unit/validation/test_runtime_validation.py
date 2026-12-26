@@ -285,6 +285,58 @@ class TestRuntimeValidation:
 
         assert result.passed is True  # Skipped, not failed
 
+    @pytest.mark.parametrize(
+        ("name", "is_test"),
+        [
+            ("test_acceptance.py", True),
+            ("acceptance_test.py", True),
+            ("conftest.py", False),
+            ("contest.py", False),
+            ("cart.test.ts", True),
+            ("cart.spec.jsx", True),
+            ("latest.js", False),
+            ("__tests__/cart.js", True),
+        ],
+    )
+    def test_a_test_among_the_changed_files_is_run(
+        self, analyzer: WorkAnalyzer, tmp_path: Path, name: str, is_test: bool
+    ) -> None:
+        """A test need not be named after a source file."""
+        changed = self._file(tmp_path, name)
+
+        found = analyzer._discover_task_tests([changed], tmp_path)
+
+        assert found == ([name] if is_test else [])
+
+    def test_a_runner_gets_only_the_tests_it_can_run(
+        self, mock_task: Mock, tmp_path: Path
+    ) -> None:
+        """A card can change both halves of a project; pytest reads no TypeScript."""
+        (tmp_path / "pyproject.toml").write_text("[project]")
+        changed = [self._file(tmp_path, n) for n in ("test_api.py", "cart.test.ts")]
+        analyzer, run = self._tests_that()
+
+        analyzer._validate_runtime(
+            mock_task, WorkEvidence(source_files=changed, project_root=str(tmp_path))
+        )
+
+        assert run.call_args.args[0] == "pytest test_api.py"
+
+    @staticmethod
+    def _file(root: Path, name: str) -> SourceFile:
+        """A file on the disk, as the reviewer has read it."""
+        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).write_text("x")
+        return SourceFile(
+            path=str(root / name),
+            relative_path=name,
+            size_bytes=1,
+            content="x",
+            has_placeholders=False,
+            extension=Path(name).suffix,
+            modified_time=datetime(2026, 12, 26),
+        )
+
     @staticmethod
     def _tests_that(**ending: Any) -> tuple[WorkAnalyzer, Mock]:
         """A reviewer whose tests end as told, and the stand-in that ran them."""
