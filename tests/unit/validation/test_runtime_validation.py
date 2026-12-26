@@ -72,40 +72,6 @@ class TestRuntimeValidation:
             project_root=str(tmp_path),
         )
 
-    def test_detect_nodejs_project_type(
-        self, analyzer: WorkAnalyzer, tmp_path: Path
-    ) -> None:
-        """Test detection of Node.js project."""
-        # Create package.json
-        (tmp_path / "package.json").write_text('{"name": "test"}')
-
-        project_type = analyzer._detect_project_type(tmp_path)
-
-        assert project_type is not None
-        assert project_type["type"] == "nodejs"
-        assert project_type["test_runner"] == "npm"
-
-    def test_detect_python_project_type(
-        self, analyzer: WorkAnalyzer, tmp_path: Path
-    ) -> None:
-        """Test detection of Python project."""
-        # Create pyproject.toml
-        (tmp_path / "pyproject.toml").write_text("[project]")
-
-        project_type = analyzer._detect_project_type(tmp_path)
-
-        assert project_type is not None
-        assert project_type["type"] == "python"
-        assert project_type["test_runner"] == "pytest"
-
-    def test_detect_no_project_type(
-        self, analyzer: WorkAnalyzer, tmp_path: Path
-    ) -> None:
-        """Test no project type detected for empty directory."""
-        project_type = analyzer._detect_project_type(tmp_path)
-
-        assert project_type is None
-
     def test_discover_task_tests_javascript(
         self, analyzer: WorkAnalyzer, tmp_path: Path
     ) -> None:
@@ -172,10 +138,10 @@ class TestRuntimeValidation:
         self, analyzer: WorkAnalyzer, tmp_path: Path
     ) -> None:
         """Test building test command for Node.js."""
-        project_type = {"type": "nodejs", "test_runner": "npm"}
+        language = "nodejs"
         test_files = ["src/calculator.test.js"]
 
-        command = analyzer._build_test_command(project_type, test_files, tmp_path)
+        command = analyzer._build_test_command(language, test_files, tmp_path)
 
         assert command == "npx jest src/calculator.test.js"
 
@@ -183,10 +149,10 @@ class TestRuntimeValidation:
         self, analyzer: WorkAnalyzer, tmp_path: Path
     ) -> None:
         """Test building test command for Python."""
-        project_type = {"type": "python", "test_runner": "pytest"}
+        language = "python"
         test_files = ["tests/test_calculator.py"]
 
-        command = analyzer._build_test_command(project_type, test_files, tmp_path)
+        command = analyzer._build_test_command(language, test_files, tmp_path)
 
         assert command == "pytest tests/test_calculator.py"
 
@@ -199,9 +165,9 @@ class TestRuntimeValidation:
         Require stack:
         - /path/to/jest.config.js
         """
-        project_type = {"type": "nodejs", "test_runner": "npm"}
+        language = "nodejs"
 
-        issues = analyzer._parse_test_failure(error_output, project_type)
+        issues = analyzer._parse_test_failure(error_output, language)
 
         assert len(issues) == 1
         assert "identity-obj-proxy" in issues[0].issue
@@ -215,9 +181,9 @@ class TestRuntimeValidation:
         error_output = """
         ModuleNotFoundError: No module named 'pytest-cov'
         """
-        project_type = {"type": "python", "test_runner": "pytest"}
+        language = "python"
 
-        issues = analyzer._parse_test_failure(error_output, project_type)
+        issues = analyzer._parse_test_failure(error_output, language)
 
         assert len(issues) == 1
         assert "pytest-cov" in issues[0].issue
@@ -237,9 +203,9 @@ class TestRuntimeValidation:
           Expected: 3
           Received: 4
         """
-        project_type = {"type": "nodejs", "test_runner": "npm"}
+        language = "nodejs"
 
-        issues = analyzer._parse_test_failure(error_output, project_type)
+        issues = analyzer._parse_test_failure(error_output, language)
 
         assert len(issues) == 1
         assert "Tests failed" in issues[0].issue
@@ -308,19 +274,58 @@ class TestRuntimeValidation:
 
         assert found == ([name] if is_test else [])
 
-    def test_a_runner_gets_only_the_tests_it_can_run(
-        self, mock_task: Mock, tmp_path: Path
+    @pytest.mark.parametrize("failing", ["pytest", "npx jest", None])
+    def test_both_halves_of_a_project_are_tested(
+        self, mock_task: Mock, tmp_path: Path, failing: str | None
     ) -> None:
-        """A card can change both halves of a project; pytest reads no TypeScript."""
+        """One language's passing tests do not speak for the other's."""
+        (tmp_path / "package.json").write_text('{"scripts": {"test": "jest"}}')
         (tmp_path / "pyproject.toml").write_text("[project]")
         changed = [self._file(tmp_path, n) for n in ("test_api.py", "cart.test.ts")]
-        analyzer, run = self._tests_that()
+        run = Mock(
+            side_effect=lambda command, *_: CheckResult(
+                command, int(command.startswith(failing or "-")), 1.0, "said"
+            )
+        )
 
-        analyzer._validate_runtime(
+        result = WorkAnalyzer(Mock(), run=run)._validate_runtime(
             mock_task, WorkEvidence(source_files=changed, project_root=str(tmp_path))
         )
 
-        assert run.call_args.args[0] == "pytest test_api.py"
+        assert [call.args[0] for call in run.call_args_list] == [
+            "pytest test_api.py",
+            "npx jest cart.test.ts",
+        ]
+        assert (result.passed, len(result.issues)) == (
+            failing is None,
+            int(failing is not None),
+        )
+
+    def test_python_tests_need_no_packaging_file(
+        self, mock_task: Mock, tmp_path: Path
+    ) -> None:
+        """The tests themselves say that there is something to run."""
+        changed = [self._file(tmp_path, "test_api.py")]
+        analyzer, run = self._tests_that()
+
+        result = analyzer._validate_runtime(
+            mock_task, WorkEvidence(source_files=changed, project_root=str(tmp_path))
+        )
+
+        assert (result.executed, run.call_count) == (True, 1)
+
+    def test_javascript_tests_need_a_package(
+        self, mock_task: Mock, tmp_path: Path
+    ) -> None:
+        """Without one, nothing says which runner they are for."""
+        changed = [self._file(tmp_path, "cart.test.ts")]
+        analyzer, run = self._tests_that()
+
+        result = analyzer._validate_runtime(
+            mock_task, WorkEvidence(source_files=changed, project_root=str(tmp_path))
+        )
+
+        assert (result.executed, run.call_count) == (False, 0)
 
     @staticmethod
     def _file(root: Path, name: str) -> SourceFile:

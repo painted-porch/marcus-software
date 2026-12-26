@@ -719,114 +719,66 @@ class WorkAnalyzer:
         return source_files
 
     def _validate_runtime(self, task: Any, evidence: WorkEvidence) -> ValidationResult:
-        """Validate runtime behavior by running task-scoped tests.
+        """Run the tests that go with the card's files.
+
+        The tests that are found say what there is to run. A card can change
+        both halves of a project, so each language's tests go to a runner of
+        their own, and all of them have to pass.
 
         Parameters
         ----------
         task : Any
-            Task being validated
+            The card, for the log.
         evidence : WorkEvidence
-            Gathered evidence with source files
+            The files its builder changed.
 
         Returns
         -------
         ValidationResult
-            Pass/fail result from test execution
+            Whether they passed, and why not. ``executed`` is False when there
+            was nothing to run; the result then says nothing about the code
+            (Codex P1 on PR #337).
         """
-        project_root = Path(evidence.project_root)
+        root = Path(evidence.project_root)
+        found = self._discover_task_tests(evidence.source_files, root)
+        tests = {
+            "python": [name for name in found if name.endswith(".py")],
+            "nodejs": [name for name in found if not name.endswith(".py")],
+        }
+        if not (root / "package.json").exists():
+            tests["nodejs"] = []
 
-        # Detect project type
-        project_type = self._detect_project_type(project_root)
-        if not project_type:
-            # No test runner detected - skip runtime validation.
-            # executed=False signals to callers that this pass-through
-            # result is NOT authoritative (Codex P1 on PR #337).
-            logger.info(
-                f"No test runner detected in {project_root} - "
-                "skipping runtime validation"
-            )
-            return ValidationResult(
-                passed=True, issues=[], ai_reasoning="", executed=False
-            )
-
-        # Find test files related to task's source files
-        # A card can change both halves of a project, and a runner stops at a
-        # file it cannot read.
-        python = project_type["type"] == "python"
-        test_files = [
-            name
-            for name in self._discover_task_tests(evidence.source_files, project_root)
-            if name.endswith(".py") == python
-        ]
-        if not test_files:
-            # No tests for this task - skip runtime validation.
-            # executed=False: test files may exist elsewhere but none
-            # were matched to this task's source files, so no runner
-            # ran on this task's code.
-            logger.info(
-                f"No tests found for task {task.id} - skipping runtime validation"
-            )
-            return ValidationResult(
-                passed=True, issues=[], ai_reasoning="", executed=False
-            )
-
-        # Build test command (task-scoped, not full suite)
-        test_command = self._build_test_command(project_type, test_files, project_root)
-        logger.info(f"Running task-scoped tests: {test_command}")
-
-        # The runner's word is final from here on: a run that failed, took too
-        # long or could not start is a real result, not a skip.
-        ran = self._run(test_command, project_root, TEST_TIMEOUT, TEST_OUTPUT)
-        if ran.timed_out:
-            logger.warning(f"Test execution timed out for task {task.id}")
-            issues = [
-                ValidationIssue(
-                    severity=ValidationSeverity.CRITICAL,
-                    issue=f"Tests timed out after {TEST_TIMEOUT:.0f} seconds",
-                    evidence="Tests did not complete in time",
-                    remediation="Optimize tests or check for infinite loops",
-                    criterion="All tests run successfully without errors",
+        issues: List[ValidationIssue] = []
+        said: List[str] = []
+        for language, names in tests.items():
+            if not names:
+                continue
+            command = self._build_test_command(language, names, root)
+            logger.info("Running the tests of card %s: %s", task.id, command)
+            # The runner's word is final: a run that failed, took too long or
+            # could not start is a real result, not a skip.
+            ran = self._run(command, root, TEST_TIMEOUT, TEST_OUTPUT)
+            if ran.timed_out:
+                issues.append(
+                    ValidationIssue(
+                        severity=ValidationSeverity.CRITICAL,
+                        issue=f"Tests timed out after {TEST_TIMEOUT:.0f} seconds",
+                        evidence=f"`{command}` did not complete in time",
+                        remediation="Optimize tests or check for infinite loops",
+                        criterion="All tests run successfully without errors",
+                    )
                 )
-            ]
-        elif ran.exit_code:
-            issues = self._parse_test_failure(ran.output_tail, project_type)
-        else:
-            logger.info(f"Runtime validation PASSED for task {task.id}")
-            issues = []
+            elif ran.exit_code:
+                issues += self._parse_test_failure(ran.output_tail, language)
+            if ran.exit_code:
+                said.append(f"Tests failed: {ran.output_tail[-500:]}")
         return ValidationResult(
-            passed=ran.exit_code == 0,
+            passed=not said,
             issues=issues,
-            ai_reasoning=(
-                f"Tests failed: {ran.output_tail[-500:]}" if ran.exit_code else ""
-            ),
+            ai_reasoning="\n".join(said),
             validation_time=datetime.utcnow(),
-            executed=True,
+            executed=any(tests.values()),
         )
-
-    def _detect_project_type(self, project_root: Path) -> dict[str, str] | None:
-        """Detect project type and test runner.
-
-        Parameters
-        ----------
-        project_root : Path
-            Project root directory
-
-        Returns
-        -------
-        dict[str, str] | None
-            Project type info or None if no test runner detected
-        """
-        # Node.js project
-        if (project_root / "package.json").exists():
-            return {"type": "nodejs", "test_runner": "npm"}
-
-        # Python project
-        if (project_root / "pyproject.toml").exists() or (
-            project_root / "setup.py"
-        ).exists():
-            return {"type": "python", "test_runner": "pytest"}
-
-        return None
 
     def _discover_task_tests(
         self, source_files: list[SourceFile], project_root: Path
@@ -968,7 +920,7 @@ class WorkAnalyzer:
         return sorted(test_files)
 
     def _build_test_command(
-        self, project_type: dict[str, str], test_files: list[str], project_root: Path
+        self, language: str, test_files: list[str], project_root: Path
     ) -> str:
         """Build test command for specific files.
 
@@ -976,8 +928,8 @@ class WorkAnalyzer:
 
         Parameters
         ----------
-        project_type : dict[str, str]
-            Project type info
+        language : str
+            ``python`` or ``nodejs``.
         test_files : list[str]
             Test files to run
         project_root : Path
@@ -991,7 +943,7 @@ class WorkAnalyzer:
         # The command goes through a shell, and a path can hold a space.
         files_arg = " ".join(shlex.quote(name) for name in test_files)
 
-        if project_type["type"] == "nodejs":
+        if language == "nodejs":
             # Read test script from package.json
             package_json_path = project_root / "package.json"
             if package_json_path.exists():
@@ -1021,15 +973,12 @@ class WorkAnalyzer:
             # Default fallback
             return f"npx jest {files_arg}"
 
-        elif project_type["type"] == "python":
-            # pytest runs unittest's classes too, and unittest passes over
-            # pytest's functions without a word.
-            return f"pytest {files_arg}"
-
-        return "echo 'No test command configured'"
+        # pytest runs unittest's classes too, and unittest passes over pytest's
+        # functions without a word.
+        return f"pytest {files_arg}"
 
     def _parse_test_failure(
-        self, error_output: str, project_type: dict[str, str]
+        self, error_output: str, language: str
     ) -> list[ValidationIssue]:
         """Parse test failure output to extract issues.
 
@@ -1037,8 +986,8 @@ class WorkAnalyzer:
         ----------
         error_output : str
             Combined test stdout and stderr output
-        project_type : dict[str, str]
-            Project type info
+        language : str
+            ``python`` or ``nodejs``.
 
         Returns
         -------
@@ -1072,9 +1021,9 @@ class WorkAnalyzer:
 
             if match:
                 remediation = ""
-                if project_type["type"] == "nodejs":
+                if language == "nodejs":
                     remediation = f"Run: npm install --save-dev {match}"
-                elif project_type["type"] == "python":
+                elif language == "python":
                     remediation = f"Run: pip install {match}"
 
                 issues.append(
