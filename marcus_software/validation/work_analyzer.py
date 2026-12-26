@@ -40,7 +40,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol
 
 from marcus_software.commands import CheckResult, run_command
 from marcus_software.validation.validation_models import (
@@ -1845,8 +1845,8 @@ not use STRUCTURAL for files that contain real code.""")
             if structural_match:
                 cited_path = structural_match.group(1)
 
-                matched_path = self._resolve_cited_path(cited_path, file_lines)
-                if matched_path is None:
+                files = self._cited_files(cited_path, file_lines)
+                if not files:
                     dropped_count += 1
                     logger.info(
                         f"{task_prefix}Dropping STRUCTURAL issue with "
@@ -1860,16 +1860,11 @@ not use STRUCTURAL for files that contain real code.""")
                 # stub-only (TODO/FIXME placeholders). This guards
                 # against the LLM hallucinating STRUCTURAL against
                 # files that contain real code.
-                content = file_content[matched_path]
-                if not self._is_structurally_empty(content):
+                if not any(self._is_structurally_empty(file_content[f]) for f in files):
                     dropped_count += 1
                     logger.info(
-                        f"{task_prefix}Dropping STRUCTURAL issue at "
-                        f"{matched_path} — file is not actually "
-                        f"empty/stub (size={len(content)}, "
-                        f"non-whitespace lines="
-                        f"{sum(1 for line in content.splitlines() if line.strip())}): "
-                        f"{issue.issue[:80]!r}"
+                        f"{task_prefix}Dropping STRUCTURAL issue: {files} "
+                        f"holds real code: {issue.issue[:80]!r}"
                     )
                     continue
 
@@ -1890,12 +1885,9 @@ not use STRUCTURAL for files that contain real code.""")
             cited_path = match.group(1)
             cited_line = int(match.group(2))
 
-            # Resolve citation against the evidence file set. Match
-            # by suffix so the LLM can cite either absolute-relative
-            # or bare filenames.
-            matched_path = self._resolve_cited_path(cited_path, file_lines)
+            files = self._cited_files(cited_path, file_lines)
 
-            if matched_path is None:
+            if not files:
                 dropped_count += 1
                 logger.info(
                     f"{task_prefix}Dropping issue with unknown file "
@@ -1909,19 +1901,18 @@ not use STRUCTURAL for files that contain real code.""")
                 # range the words stand on, a model often gets wrong, and
                 # comparing with the first line cited alone threw away
                 # faults that were real (#1167).
-                if not self._is_in_file(quote, file_content[matched_path]):
+                if not any(self._is_in_file(quote, file_content[f]) for f in files):
                     dropped_count += 1
                     logger.info(
                         f"{task_prefix}Dropping issue with a quote that is not "
-                        f"in {matched_path}: {quote[:80]!r}"
+                        f"in {files}: {quote[:80]!r}"
                     )
                     continue
-            elif cited_line not in file_lines[matched_path]:
+            elif not any(cited_line in file_lines[f] for f in files):
                 dropped_count += 1
                 logger.info(
                     f"{task_prefix}Dropping issue with out-of-range "
-                    f"line citation {matched_path}:{cited_line} "
-                    f"(file has {len(file_lines[matched_path])} lines): "
+                    f"line citation {files}:{cited_line}: "
                     f"{issue.issue[:80]!r}"
                 )
                 continue
@@ -2006,36 +1997,31 @@ not use STRUCTURAL for files that contain real code.""")
         return bool(wanted) and all(line in text for line in wanted)
 
     @staticmethod
-    def _resolve_cited_path(
-        cited_path: str, file_lines: Dict[str, Dict[int, str]]
-    ) -> Optional[str]:
-        """Resolve an LLM-cited path to an evidence-file relative path.
+    def _cited_files(cited_path: str, names: Iterable[str]) -> List[str]:
+        """Return the files a citation can mean.
 
-        LLMs cite paths inconsistently — sometimes as the relative
-        path from the project root, sometimes as a bare filename,
-        sometimes with leading ``./``. This helper does a
-        suffix-tolerant match against the evidence file set.
+        A model names a file by its whole path, with ``./`` before it, or by
+        its last part alone.
 
         Parameters
         ----------
         cited_path : str
-            Path as the LLM wrote it.
-        file_lines : Dict[str, Dict[int, str]]
-            Map of evidence file relative paths to line maps.
+            Path as the model wrote it.
+        names : Iterable[str]
+            The paths of the files it was shown.
 
         Returns
         -------
-        Optional[str]
-            Matched relative path, or None if no evidence file
-            matches.
+        List[str]
+            The file with exactly that path. Without one, every file whose
+            path ends with it, whole names compared: ``calc.py`` is not
+            ``mycalc.py``. Empty when none does.
         """
-        normalized = cited_path.lstrip("./")
-        for rel_path in file_lines:
-            if rel_path == cited_path or rel_path == normalized:
-                return rel_path
-            if rel_path.endswith(cited_path) or rel_path.endswith(normalized):
-                return rel_path
-        return None
+        wanted = cited_path.removeprefix("./").strip("/")
+        shown = list(names)
+        if wanted in shown:
+            return [wanted]
+        return [name for name in shown if name.endswith(f"/{wanted}")]
 
     @staticmethod
     def _is_structurally_empty(content: str) -> bool:

@@ -171,6 +171,59 @@ VALIDATION RESULT: FAIL"""
         assert self._review(analyzer, answer).passed is False
 
 
+class TestWhichFileIsMeant:
+    """A fault is held against the file it names, and not another like it."""
+
+    FILES = {
+        "archive/calc.py": "return a - b",
+        "calc.py": "return a + b",
+        "mycalc.py": "return a * b",
+        "app/(shop)/page.tsx": "return <Cart />",
+        "app/admin/page.tsx": "return <Admin />",
+    }
+
+    @pytest.mark.parametrize(
+        ("cited", "quote", "kept"),
+        [
+            ("calc.py", "return a + b", True),
+            ("./calc.py", "return a + b", True),
+            ("calc.py", "return a - b", False),
+            ("calc.py", "return a * b", False),
+            ("archive/calc.py", "return a - b", True),
+            ("app/(shop)/page.tsx", "return <Cart />", True),
+            ("page.tsx", "return <Admin />", True),
+            ("page.tsx", "return <Nothing />", False),
+            ("alc.py", "return a + b", False),
+        ],
+    )
+    def test_the_quote_is_looked_up_there(
+        self, cited: str, quote: str, kept: bool
+    ) -> None:
+        """The whole path wins; a bare name can be any file of that name."""
+        evidence = WorkEvidence(
+            source_files=[
+                SourceFile(
+                    path=f"/p/{name}",
+                    relative_path=name,
+                    size_bytes=len(text),
+                    content=text,
+                    has_placeholders=False,
+                    extension=".py",
+                    modified_time=datetime(2026, 12, 26),
+                )
+                for name, text in self.FILES.items()
+            ],
+            project_root="/p",
+        )
+        analyzer = WorkAnalyzer(Mock())
+
+        result = analyzer._verify_citations(
+            analyzer._parse_validation_response(_answer(quote, f"{cited}:1")), evidence
+        )
+
+        assert len(result.issues) == int(kept)
+
+
 class TestTheVerdictComesLast:
     """The prompt asks for the examination first and the verdict after it."""
 
