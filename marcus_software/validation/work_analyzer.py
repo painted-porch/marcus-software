@@ -28,6 +28,11 @@ it running. The end of what the tests print is read for the reason of a failure,
 where their summary is; the kernel read the beginning. And a test the builder
 wrote is run whatever it is called, where the kernel looked only for tests named
 after a source file.
+
+Only Python and JavaScript tests are run here. The kernel had a branch for Maven
+that nothing could reach, since it never found a Java test, and a first Maven run
+takes longer than a review waits. For other languages the model decides, and the
+commands on the check card are where the project's own test run belongs.
 """
 
 import json
@@ -40,7 +45,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple
 
 from marcus_software.commands import CheckResult, run_command
 from marcus_software.validation.validation_models import (
@@ -821,10 +826,6 @@ class WorkAnalyzer:
         ).exists():
             return {"type": "python", "test_runner": "pytest"}
 
-        # Java project
-        if (project_root / "pom.xml").exists():
-            return {"type": "java", "test_runner": "maven"}
-
         return None
 
     def _discover_task_tests(
@@ -1024,16 +1025,6 @@ class WorkAnalyzer:
             # pytest runs unittest's classes too, and unittest passes over
             # pytest's functions without a word.
             return f"pytest {files_arg}"
-
-        elif project_type["type"] == "java":
-            # Maven or Gradle
-            if (project_root / "pom.xml").exists():
-                return "mvn test"
-            elif (project_root / "build.gradle").exists() or (
-                project_root / "build.gradle.kts"
-            ).exists():
-                return "./gradlew test"
-            return "mvn test"
 
         return "echo 'No test command configured'"
 
@@ -1738,202 +1729,93 @@ not use STRUCTURAL for files that contain real code.""")
         self,
         result: ValidationResult,
         evidence: WorkEvidence,
-        task_id: str = "",
+        task_id: Optional[str] = None,
     ) -> ValidationResult:
-        """
-        Drop validation issues whose citations can't be verified.
+        """Drop the faults that the code does not bear out.
 
-        The validator prompt requires every FAIL verdict to cite
-        ``file:line`` with a verbatim quote of the line content, or
-        ``file:STRUCTURAL`` for file-level issues (empty, stub-only).
-        This method re-reads each cited line from the source files
-        and checks whether the quoted text actually appears there;
-        for STRUCTURAL citations it verifies the file is actually
-        empty/stub via ``_is_structurally_empty``.
-
-        Scope note — ``file:STRUCTURAL`` is intentionally limited to
-        content-emptiness checks (empty, whitespace-only, TODO/FIXME
-        stub-only). Other flavors of structural failure (missing
-        imports, wrong file extensions, missing entirely) are either
-        already covered by the existing line-citation path
-        (missing-import claims can cite line 1 with a quote of
-        whatever's there) or fall outside the scope of the citation
-        verifier and should be caught by runtime tests or a
-        dedicated pre-check. Expanding STRUCTURAL into a broader
-        escape hatch reintroduces the hallucination risk this layer
-        exists to eliminate.
-
-        Hallucinated citations (quote doesn't match the actual line,
-        or STRUCTURAL claim against a file with real code) are
-        dropped. This is the ground-truth check on the ground-truth
-        checker — LLMs cannot fabricate line numbers the grader
-        will verify, so requiring citation + quote eliminates the
-        vast majority of confabulated violations.
+        A model can invent a fault. It cannot invent code that is in the file,
+        so every fault has to name a file and quote it (issue #337). What
+        counts is that the file says so: which line of a range the words stand
+        on, a model often gets wrong, and a check of the first line cited threw
+        away faults that were real (#1167).
 
         Parameters
         ----------
         result : ValidationResult
-            Raw validation result from the LLM.
+            What the model found.
         evidence : WorkEvidence
-            Source file evidence used during validation. Citations
-            are verified against these file contents.
+            The files it was shown.
+        task_id : Optional[str]
+            The card, for the log.
 
         Returns
         -------
         ValidationResult
-            Filtered result. If all issues were hallucinated, the
-            result's ``passed`` flag flips to True.
+            The faults that stand. It passed when none does.
         """
         if not result.issues:
             return result
-
-        # Build a ``{relative_path: {line_number: line_text}}`` map
-        # for fast citation lookup. Only source files discovered by
-        # the evidence gatherer are trustworthy anchors.
-        file_lines: Dict[str, Dict[int, str]] = {}
-        file_content: Dict[str, str] = {}
-        for sf in evidence.source_files:
-            lines = sf.content.splitlines()
-            file_lines[sf.relative_path] = {i + 1: line for i, line in enumerate(lines)}
-            file_content[sf.relative_path] = sf.content
-
-        # Regex for ``path/to/file.ext:LINE`` citations. Allows
-        # common path characters and arbitrary extensions. The line
-        # number is captured for lookup.
-        citation_pattern = re.compile(
-            r"([\w./\-]+\.[\w]+):(\d+)",
-        )
-        # Regex for ``path/to/file.ext:STRUCTURAL`` citations.
-        # Structural citations represent file-level failures (empty,
-        # TODO-only, whitespace-only) that have no citable line. The
-        # verifier confirms the structural claim against the actual
-        # file content before preserving the issue — Codex P2 on
-        # PR #337.
-        structural_pattern = re.compile(
-            r"([\w./\-]+\.[\w]+):STRUCTURAL",
-        )
-
-        verified_issues: List[ValidationIssue] = []
-        dropped_count = 0
-        task_prefix = f"[task {task_id}] " if task_id else ""
-
+        contents = {f.relative_path: f.content for f in evidence.source_files}
+        stand: List[ValidationIssue] = []
         for issue in result.issues:
-            # Pull the citation candidates from evidence + remediation.
-            # The prompt asks for file:line in EVIDENCE but real LLM
-            # output sometimes places it in REMEDIATION or inline.
-            blob = " ".join(
-                [
-                    issue.evidence or "",
-                    issue.remediation or "",
-                    issue.issue or "",
-                ]
-            )
-
-            # First, check for a STRUCTURAL citation (file-level
-            # failure, no line). Evaluate before the line-citation
-            # path because STRUCTURAL is strictly more permissive —
-            # it preserves issues that don't fit the line-quote
-            # contract.
-            structural_match = structural_pattern.search(blob)
-            if structural_match:
-                cited_path = structural_match.group(1)
-
-                files = self._cited_files(cited_path, file_lines)
-                if not files:
-                    dropped_count += 1
-                    logger.info(
-                        f"{task_prefix}Dropping STRUCTURAL issue with "
-                        f"unknown file citation {cited_path!r}: "
-                        f"{issue.issue[:80]!r}"
-                    )
-                    continue
-
-                # Verify the structural claim matches reality: the
-                # file must actually be empty, whitespace-only, or
-                # stub-only (TODO/FIXME placeholders). This guards
-                # against the LLM hallucinating STRUCTURAL against
-                # files that contain real code.
-                if not any(self._is_structurally_empty(file_content[f]) for f in files):
-                    dropped_count += 1
-                    logger.info(
-                        f"{task_prefix}Dropping STRUCTURAL issue: {files} "
-                        f"holds real code: {issue.issue[:80]!r}"
-                    )
-                    continue
-
-                # STRUCTURAL citation verified — preserve the issue.
-                verified_issues.append(issue)
-                continue
-
-            match = citation_pattern.search(blob)
-            if not match:
-                # No citation at all → hallucination, drop.
-                dropped_count += 1
-                logger.info(
-                    f"{task_prefix}Dropping issue without file:line "
-                    f"citation: {issue.issue[:80]!r}"
+            doubt = self._doubt(issue, contents)
+            if doubt:
+                logger.warning(
+                    "[task %s] A fault is dropped: %s: %r",
+                    task_id,
+                    doubt,
+                    issue.issue[:80],
                 )
-                continue
-
-            cited_path = match.group(1)
-            cited_line = int(match.group(2))
-
-            files = self._cited_files(cited_path, file_lines)
-
-            if not files:
-                dropped_count += 1
-                logger.info(
-                    f"{task_prefix}Dropping issue with unknown file "
-                    f"citation {cited_path!r}: {issue.issue[:80]!r}"
-                )
-                continue
-
-            quote = self._quoted_code(issue.evidence or "")
-            if quote:
-                # What counts is that the file says so. Which line of a
-                # range the words stand on, a model often gets wrong, and
-                # comparing with the first line cited alone threw away
-                # faults that were real (#1167).
-                if not any(self._is_in_file(quote, file_content[f]) for f in files):
-                    dropped_count += 1
-                    logger.info(
-                        f"{task_prefix}Dropping issue with a quote that is not "
-                        f"in {files}: {quote[:80]!r}"
-                    )
-                    continue
-            elif not any(cited_line in file_lines[f] for f in files):
-                dropped_count += 1
-                logger.info(
-                    f"{task_prefix}Dropping issue with out-of-range "
-                    f"line citation {files}:{cited_line}: "
-                    f"{issue.issue[:80]!r}"
-                )
-                continue
-
-            # Citation verified — keep the issue.
-            verified_issues.append(issue)
-
-        if dropped_count > 0:
-            logger.warning(
-                f"{task_prefix}Citation verification dropped "
-                f"{dropped_count} of {len(result.issues)} validation "
-                f"issues as hallucinated (unverifiable file:line citations)"
-            )
-
-        # If all issues were hallucinated, the result passes.
-        new_passed = len(verified_issues) == 0
-
+            else:
+                stand.append(issue)
         return ValidationResult(
-            passed=new_passed,
-            issues=verified_issues,
+            passed=not stand,
+            issues=stand,
             ai_reasoning=(
-                f"{result.ai_reasoning}\n\n"
-                f"[citation verification: kept "
-                f"{len(verified_issues)}, dropped {dropped_count}]"
+                f"{result.ai_reasoning}\n\n[citation verification: kept "
+                f"{len(stand)}, dropped {len(result.issues) - len(stand)}]"
             ),
             validation_time=result.validation_time,
             executed=result.executed,
         )
+
+    def _doubt(self, issue: ValidationIssue, contents: Dict[str, str]) -> str:
+        """Say why a fault cannot be believed, or return an empty string.
+
+        Parameters
+        ----------
+        issue : ValidationIssue
+            The fault.
+        contents : Dict[str, str]
+            The text of each file the model was shown, by its path.
+
+        Returns
+        -------
+        str
+            The reason, for the log.
+        """
+        # EVIDENCE is where the citation is asked for; models also put it in
+        # the advice or in the fault itself.
+        said = f"{issue.evidence} {issue.remediation} {issue.issue}"
+        cited = self._cited_files(said, contents, "STRUCTURAL")
+        if cited:
+            # A whole file is at fault: empty, or placeholders only.
+            files = cited[0]
+            if any(self._is_structurally_empty(contents[f]) for f in files):
+                return ""
+            return f"{files} holds real code"
+        cited = self._cited_files(said, contents, r"\d+")
+        if not cited:
+            return "it names no line of a file that was shown"
+        files, line = cited
+        quote = self._quoted_code(issue.evidence)
+        if quote:
+            if any(self._is_in_file(quote, contents[f]) for f in files):
+                return ""
+            return f"its quote is not in {files}"
+        if any(0 < int(line) <= len(contents[f].splitlines()) for f in files):
+            return ""
+        return f"{files} has no line {line}"
 
     @staticmethod
     def _quoted_code(evidence: str) -> str:
@@ -1990,31 +1872,45 @@ not use STRUCTURAL for files that contain real code.""")
         return bool(wanted) and all(line in text for line in wanted)
 
     @staticmethod
-    def _cited_files(cited_path: str, names: Iterable[str]) -> List[str]:
-        """Return the files a citation can mean.
+    def _cited_files(
+        said: str, shown: Iterable[str], place: str
+    ) -> Optional[Tuple[List[str], str]]:
+        """Find the first ``file:place`` in what a model said.
 
-        A model names a file by its whole path, with ``./`` before it, or by
-        its last part alone.
+        The names of the files are known, so they are what is looked for. A
+        pattern for "something like a path" stops at a space or a bracket, and
+        a file name may hold either.
 
         Parameters
         ----------
-        cited_path : str
-            Path as the model wrote it.
-        names : Iterable[str]
+        said : str
+            The model's words.
+        shown : Iterable[str]
             The paths of the files it was shown.
+        place : str
+            A pattern for what follows the colon.
 
         Returns
         -------
-        List[str]
-            The file with exactly that path. Without one, every file whose
-            path ends with it, whole names compared: ``calc.py`` is not
-            ``mycalc.py``. Empty when none does.
+        Optional[Tuple[List[str], str]]
+            The files that can be meant, and the place. The file with exactly
+            the path given; without one, every file whose path ends with it,
+            whole names compared, so ``calc.py`` is not ``mycalc.py``. None
+            when no file shown is named.
         """
-        wanted = cited_path.removeprefix("./").strip("/")
-        shown = list(names)
-        if wanted in shown:
-            return [wanted]
-        return [name for name in shown if name.endswith(f"/{wanted}")]
+        paths = list(shown)
+        meant: Dict[str, List[str]] = {}
+        for path in paths:
+            parts = path.split("/")
+            for start in range(len(parts)):
+                meant.setdefault("/".join(parts[start:]), []).append(path)
+        meant.update({path: [path] for path in paths})
+        if not meant:
+            return None
+        # The longest first, so that "calc math.py" is not read as "math.py".
+        names = "|".join(re.escape(n) for n in sorted(meant, key=len, reverse=True))
+        found = re.search(rf"(?<![\w./\-])(?:\./)?({names}):({place})", said)
+        return (meant[found.group(1)], found.group(2)) if found else None
 
     @staticmethod
     def _is_structurally_empty(content: str) -> bool:

@@ -180,6 +180,8 @@ class TestWhichFileIsMeant:
         "mycalc.py": "return a * b",
         "app/(shop)/page.tsx": "return <Cart />",
         "app/admin/page.tsx": "return <Admin />",
+        "src/calc math.py": "return a ** b",
+        "math.py": "",
     }
 
     @pytest.mark.parametrize(
@@ -194,13 +196,41 @@ class TestWhichFileIsMeant:
             ("page.tsx", "return <Admin />", True),
             ("page.tsx", "return <Nothing />", False),
             ("alc.py", "return a + b", False),
+            ("src/calc math.py", "return a ** b", True),
+            ("calc math.py", "return a ** b", True),
+            ("other/calc.py", "return a + b", False),
         ],
     )
     def test_the_quote_is_looked_up_there(
         self, cited: str, quote: str, kept: bool
     ) -> None:
         """The whole path wins; a bare name can be any file of that name."""
-        evidence = WorkEvidence(
+        analyzer = WorkAnalyzer(Mock())
+
+        result = analyzer._verify_citations(
+            analyzer._parse_validation_response(_answer(quote, f"{cited}:1")),
+            self._evidence(),
+        )
+
+        assert len(result.issues) == int(kept)
+
+    @pytest.mark.parametrize(
+        ("cited", "kept"), [("math.py", True), ("calc math.py", False)]
+    )
+    def test_an_empty_file_is_the_one_named(self, cited: str, kept: bool) -> None:
+        """``STRUCTURAL`` says that a file holds nothing, and is checked."""
+        analyzer = WorkAnalyzer(Mock())
+        answer = f"❌ CRITERION 1: x\n   EVIDENCE: {cited}:STRUCTURAL\n"
+
+        result = analyzer._verify_citations(
+            analyzer._parse_validation_response(answer), self._evidence()
+        )
+
+        assert len(result.issues) == int(kept)
+
+    def _evidence(self) -> WorkEvidence:
+        """The files, as the reviewer has read them."""
+        return WorkEvidence(
             source_files=[
                 SourceFile(
                     path=f"/p/{name}",
@@ -215,13 +245,6 @@ class TestWhichFileIsMeant:
             ],
             project_root="/p",
         )
-        analyzer = WorkAnalyzer(Mock())
-
-        result = analyzer._verify_citations(
-            analyzer._parse_validation_response(_answer(quote, f"{cited}:1")), evidence
-        )
-
-        assert len(result.issues) == int(kept)
 
 
 class TestTheVerdictComesLast:
