@@ -354,7 +354,7 @@ class WorkAnalyzer:
                     issues=[],
                     ai_reasoning="Not reviewed",
                     validation_time=datetime.utcnow(),
-                    unanswered=f"the review can read none of the changed files: {names}",
+                    unanswered=f"the review can read no changed file: {names}",
                 )
             logger.warning(
                 f"No source files found for task {task.id} in {evidence.project_root}"
