@@ -115,6 +115,7 @@ It registers with the role `verifier`; a project should offer its other cards on
 Started with `--review`, the verifier also reviews the code of an `implement` card once every command has passed ([#975](https://github.com/painted-porch/marcus/issues/975)).
 It needs the input `checked_card` on the `verify` card: the name, description, labels and criteria of the card it checks, written by setup (kernel contract 2.19.0 and later).
 Without it nothing is reviewed.
+With it every such card is, whatever its labels ([#16](https://github.com/painted-porch/marcus-software/issues/16)): setup writes `checked_card` only on the check of a card that makes code.
 
 | The card's own tests | The model | The work |
 | --- | --- | --- |
@@ -122,11 +123,13 @@ Without it nothing is reviewed.
 | pass | finds a fault | passes; the fault is in the close's evidence |
 | there are none | finds a fault | goes back, at most twice, and not twice for the same fault |
 | pass, or there are none | cannot be asked | passes; the evidence says that nobody reviewed it |
+| none, and the card lists no criteria | finds a fault, going by the description | passes; the fault is in the close's evidence |
 
 Work in files the review cannot read (SQL, shell scripts, settings), or that only removes code, passes in the same way as when the model cannot be asked.
 
 A model's word alone never ends a card: the kernel gives a card up after three redos, with everything that waits for it.
 So when no redo is left and only the model objects, the work passes and the evidence says why.
+The model's whole answer goes to the verifier's log whenever it names a fault.
 The close's `review` field holds `result` (`clear`, `objected` or `not_done`), `tests` (`passed` or `none`), `faults` and `why`.
 
 The model is asked through Claude Code, so `claude` must be installed and signed in, and the review uses that subscription.

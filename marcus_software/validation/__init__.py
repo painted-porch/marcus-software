@@ -10,7 +10,6 @@ moving here a few files at a time (painted-porch/marcus#929):
   files and asks a model about the rest;
 - ``claude_code``: the model it asks, through Claude Code;
 - ``validation_models``: what the review looks at and what it finds;
-- ``task_filter``: which cards are reviewed;
 - ``retry_tracker``: whether a builder came back with the same faults.
 
 They come from the kernel's files at ``5bedbaf3`` (painted-porch/marcus#973 and

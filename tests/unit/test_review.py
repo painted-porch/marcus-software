@@ -111,9 +111,33 @@ class TestWhoDecides:
             "CRITERION 1: it splits: parser.py:2 To do: Split it"
         ]
 
-    def test_a_card_that_makes_no_code_is_not_reviewed(self) -> None:
-        """The labels say so, as in the kernel."""
-        assert review_all(found(), card={**CARD, "labels": ["documentation"]}) == [None]
+    @pytest.mark.parametrize("labels", [["spec_gap"], ["composition"], []])
+    def test_a_cards_labels_do_not_matter(self, labels: list[str]) -> None:
+        """Setup writes ``checked_card`` for a card that makes code, and no other.
+
+        In the real run of 2026-12-27 the command line and the entry point went
+        through unread, because the review did not know their labels (#16).
+        """
+        [review] = review_all(found(), card={**CARD, "labels": labels})
+
+        assert review is not None and review.result == "clear"
+
+    @pytest.mark.parametrize("empty", [None, [], [" "], {"criteria": [], "type": "x"}])
+    def test_with_a_description_alone_an_objection_is_only_kept(
+        self, empty: Any
+    ) -> None:
+        """What the model reads out of a sentence is no ground to refuse work."""
+        card = {**CARD, "completion_criteria": empty, "acceptance_criteria": []}
+
+        [review] = review_all(found(fault()), card=card)
+
+        assert review is not None
+        assert (review.result, review.sends_back, len(review.faults)) == (
+            "objected",
+            False,
+            1,
+        )
+        assert "no criteria" in review.why
 
     def test_the_card_is_reviewed_as_setup_wrote_it(self) -> None:
         """Both its lists, and the commit its work starts from."""

@@ -15,6 +15,8 @@ found. This says what the verifier does about it:
   the evidence says that it was overruled. The kernel's own review did the same
   after three refusals, since a model that insisted had stopped 64 cards for
   good (painted-porch/marcus, health report of 2026-04-26);
+- a card that lists no criteria is judged by its description, and an objection
+  to that is only kept;
 - when the model cannot be asked, the work passes and the evidence says that
   nobody reviewed it.
 """
@@ -29,12 +31,11 @@ from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 from marcus_software.validation.claude_code import ClaudeCode
 from marcus_software.validation.retry_tracker import RetryTracker
-from marcus_software.validation.task_filter import should_validate_task
 from marcus_software.validation.validation_models import (
     ValidationIssue,
     ValidationResult,
 )
-from marcus_software.validation.work_analyzer import Checkout, WorkAnalyzer
+from marcus_software.validation.work_analyzer import Checkout, WorkAnalyzer, criteria_of
 
 logger = logging.getLogger(__name__)
 
@@ -103,8 +104,8 @@ class Reviewing(Protocol):
 
     def review(
         self, root: Path, baseline: Optional[str], card_id: str, card: Dict[str, Any]
-    ) -> Optional[Review]:
-        """Review one card's code; None when its kind is not reviewed."""
+    ) -> Review:
+        """Review one card's code."""
 
     def take_costs(self) -> List[Dict[str, Any]]:
         """Hand over what the reviews so far cost, once."""
@@ -139,7 +140,7 @@ class CodeReview:
 
     def review(
         self, root: Path, baseline: Optional[str], card_id: str, card: Dict[str, Any]
-    ) -> Optional[Review]:
+    ) -> Review:
         """
         Review one card's code.
 
@@ -158,9 +159,9 @@ class CodeReview:
 
         Returns
         -------
-        Optional[Review]
-            None for a card whose labels do not say that it makes working
-            code; such a card is not reviewed.
+        Review
+            What the review came to. Every card is reviewed: setup writes what
+            a card asks for only on the check of one that makes code (#16).
         """
         task = SimpleNamespace(
             id=card_id,
@@ -170,8 +171,6 @@ class CodeReview:
             completion_criteria=card.get("completion_criteria"),
             acceptance_criteria=card.get("acceptance_criteria"),
         )
-        if not should_validate_task(task):
-            return None
         found = self._analyzer.validate_implementation_task(
             task, Checkout(root, baseline)
         )
@@ -184,7 +183,10 @@ class CodeReview:
             faults = tuple(found.objections)
             why = "the card's own tests pass, and they decide" if faults else ""
             return Review("objected" if faults else "clear", tests, faults, why=why)
-        overruled = self._heard_enough(card_id, found)
+        if not criteria_of(task):
+            overruled = "the card lists no criteria, only a description"
+        else:
+            overruled = self._heard_enough(card_id, found)
         return Review(
             "objected",
             tests,
