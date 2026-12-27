@@ -312,7 +312,7 @@ class WorkAnalyzer:
 
         evidence = self.gather_evidence(task, checkout)
 
-        # Check if no source files discovered (immediate failure) --
+        # Check if the builder changed no file at all (immediate failure) --
         # unless the project's own ADR-0013 K2 registration declares
         # this task type as not requiring a source tree at all
         # (K3, issue #798): a board-only project (Minecraft, an ops
@@ -341,6 +341,20 @@ class WorkAnalyzer:
                         "type (ADR-0013 K3); not a code-producing task."
                     ),
                     validation_time=datetime.utcnow(),
+                )
+            changed = self._get_git_delta_files(
+                evidence.project_root, checkout.baseline
+            )
+            if changed:
+                # A schema, a script, settings, or code that was removed: the
+                # work is there, and it is only this review that cannot read it.
+                names = ", ".join(changed[:5]) + (", ..." if changed[5:] else "")
+                return ValidationResult(
+                    passed=True,
+                    issues=[],
+                    ai_reasoning="Not reviewed",
+                    validation_time=datetime.utcnow(),
+                    unanswered=f"the review can read none of the changed files: {names}",
                 )
             logger.warning(
                 f"No source files found for task {task.id} in {evidence.project_root}"

@@ -123,6 +123,8 @@ Without it nothing is reviewed.
 | there are none | finds a fault | goes back, at most twice, and not twice for the same fault |
 | pass, or there are none | cannot be asked | passes; the evidence says that nobody reviewed it |
 
+Work in files the review cannot read (SQL, shell scripts, settings), or that only removes code, passes in the same way as when the model cannot be asked.
+
 A model's word alone never ends a card: the kernel gives a card up after three redos, with everything that waits for it.
 So when no redo is left and only the model objects, the work passes and the evidence says why.
 The close's `review` field holds `result` (`clear`, `objected` or `not_done`), `tests` (`passed` or `none`), `faults` and `why`.

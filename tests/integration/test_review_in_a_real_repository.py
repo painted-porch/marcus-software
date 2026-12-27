@@ -94,6 +94,46 @@ class TestWhichFilesAreTheBuilders:
 
         assert read(checked_out(repo, builder, start)) == []
 
+    @pytest.mark.parametrize("name", ["schema.sql", "deploy.sh", "settings.yaml"])
+    def test_work_it_cannot_read_is_not_a_fault(
+        self, repo: Path, builder: Path, name: str
+    ) -> None:
+        """The builder did its card in a kind of file the review does not read."""
+        commit(builder, name)
+
+        result = WorkAnalyzer(ClaudeCode()).validate_implementation_task(
+            CARD, checked_out(repo, builder)
+        )
+
+        assert (result.passed, result.issues, name in result.unanswered) == (
+            True,
+            [],
+            True,
+        )
+
+    def test_a_deletion_is_not_a_fault(self, repo: Path, builder: Path) -> None:
+        """A card can ask for code to be removed."""
+        git(builder, "rm", "-q", "start.py")
+        git(builder, "commit", "-q", "-m", "gone")
+
+        result = WorkAnalyzer(ClaudeCode()).validate_implementation_task(
+            CARD, checked_out(repo, builder)
+        )
+
+        assert (result.passed, "start.py" in result.unanswered) == (True, True)
+
+    def test_a_builder_that_changed_nothing_does_not_pass(
+        self, repo: Path, builder: Path
+    ) -> None:
+        """No work is not the same as work nobody can read."""
+        start = git(repo, "rev-parse", "main")
+
+        result = WorkAnalyzer(ClaudeCode()).validate_implementation_task(
+            CARD, checked_out(repo, builder, start)
+        )
+
+        assert (result.passed, result.unanswered) == (False, "")
+
     def test_work_already_on_main_is_measured_from_its_start(
         self, repo: Path, builder: Path
     ) -> None:
