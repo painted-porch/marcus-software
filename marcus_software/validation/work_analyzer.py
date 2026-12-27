@@ -166,6 +166,27 @@ class Checkout:
     requires_source_tree: bool = True
 
 
+def _is_open(quote: List[str]) -> bool:
+    """
+    Say whether a quote's code goes on after these lines.
+
+    Parameters
+    ----------
+    quote : List[str]
+        What has been read of it.
+
+    Returns
+    -------
+    bool
+        True between its opening and its closing marks. A quote without marks
+        is never open: nothing says where it ends.
+    """
+    text = "\n".join(quote).strip()
+    if text.startswith("```"):
+        return text.count("```") == 1
+    return text.startswith("`") and (len(text) == 1 or not text.endswith("`"))
+
+
 class WorkAnalyzer:
     """The review of one card's code.
 
@@ -1495,11 +1516,12 @@ not use STRUCTURAL for files that contain real code.""")
                 continue
 
             # 2) Inline ``Keyword: value`` form.
-            # In quoted code only capitals make a field: the code itself can
-            # have a line such as ``evidence: string``.
+            # Quoted code can have a line such as ``evidence: string``, so
+            # until its marks close only capitals make a field.
             matched_keyword: Optional[str] = None
             match = _FIELD.match(line)
-            if match and (current_section != "quote" or match[1].isupper()):
+            in_code = current_section == "quote" and _is_open(sections["quote"])
+            if match and (not in_code or match[1].isupper()):
                 name = match[1].lower()
                 matched_keyword = name if name in field_names else "remediation"
 

@@ -364,3 +364,26 @@ class TestTheBuilderLearnsWhatToDo:
         [fault] = WorkAnalyzer(Mock())._read_answers([answer]).issues
 
         assert fault.issue == "CRITERION 1: It saves. Then it lists - at once."
+
+    @pytest.mark.parametrize(
+        "quote",
+        [
+            "Quote: `return None`",
+            "Quote:\n```js\nconst fault = {\n  evidence: 'x',\n};\n```",
+            "Quote: `const fault = {\n  evidence: 'x',\n};`",
+            "Quote: return None",
+        ],
+        ids=["one line", "fenced", "several lines", "bare"],
+    )
+    def test_a_quote_ends_where_its_marks_close(self, quote: str) -> None:
+        """Fields after it count in any case; lines inside it never do."""
+        answer = (
+            "❌ CRITERION 1: It saves.\nEvidence: a.js:1\n"
+            f"{quote}\nExplanation: Nothing is saved.\nRemediation: Save it.\n"
+        )
+
+        [fault] = WorkAnalyzer(Mock())._read_answers([answer]).issues
+
+        why = fault.evidence.split("WHY: ")[-1]
+        assert (why, fault.remediation) == ("Nothing is saved.", "Save it.")
+        assert ("evidence: 'x'" in fault.evidence) == ("evidence" in quote)
