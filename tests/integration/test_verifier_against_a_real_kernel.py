@@ -10,7 +10,9 @@ the command fails, it sends the implement card back instead (marcus#965). It
 costs nothing: the server's model is off and the command is local.
 """
 
+import json
 import subprocess  # nosec B404 - the test's own git fixture
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Tuple
 
@@ -18,7 +20,8 @@ import pytest
 from marcus_toolkit import server as kernel_server
 
 from marcus_software.kernel import open_agent, open_board
-from marcus_software.verifier import ROLE, SKILLS, Verifier
+from marcus_software.review import CodeReview
+from marcus_software.verifier import ROLE, SKILLS, Verifier, check_work
 
 pytestmark = pytest.mark.integration
 
@@ -54,7 +57,7 @@ def _make_repo(tmp_path: Path) -> Tuple[Path, str]:
     return repo, _git(repo, "rev-parse", "HEAD")
 
 
-def _seed(url: str, name: str, repo: Path, command: str) -> str:
+def _seed(url: str, name: str, repo: Path, command: str, **inputs: Any) -> str:
     """Create X (implement), Y (verify X, carrying the command) and Z (after Y).
 
     Card ids are unique across the server, so each is ``<name>-x`` and so on.
@@ -82,6 +85,7 @@ def _seed(url: str, name: str, repo: Path, command: str) -> str:
                         "inputs": {
                             "verification_commands": [command],
                             "implement_card": f"{name}-x",
+                            **inputs,
                         },
                     },
                     {
@@ -382,3 +386,127 @@ def test_failed_work_the_kernel_did_not_merge_stays_off_main(
     outcome = Verifier(verifier_agent, repo).verify_one(max_asks=1)
 
     assert (outcome.status, _git(repo, "rev-parse", "main")) == ("rejected", start)
+
+
+#: What setup writes on a verify card about the card it checks (marcus#975).
+ASKED_FOR = {
+    "name": "Build the parser",
+    "description": "parse(s) splits a string on commas.",
+    "labels": ["implement"],
+    "completion_criteria": ["'a,b' gives two parts"],
+    "acceptance_criteria": ["an empty string gives no parts"],
+}
+#: A fault in the parser ``_build`` writes: an empty string gives one part.
+FAULT = (
+    "❌ CRITERION 2: an empty string gives no parts\n   SEVERITY: MAJOR\n"
+    "   EVIDENCE: parser.py:2\n   QUOTE: `return s.split(',')`\n"
+    "   REMEDIATION: Return [] for an empty string.\n\nVALIDATION RESULT: FAIL"
+)
+
+
+def _reviewing(url: str, name: str, project: str, repo: Path) -> Verifier:
+    """A verifier that reviews, as its command line makes it with ``--review``."""
+    review = CodeReview()
+    return Verifier(
+        _agent(url, f"{name}-verifier", project, role=ROLE),
+        repo,
+        check=partial(check_work, reviewing=review),
+        take_costs=review.take_costs,
+    )
+
+
+def test_with_no_test_the_model_decides_once(
+    running_kernel: kernel_server.ServerUnderTest,
+    tmp_path: Path,
+    seen: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its objection sends the card back; the same one again does not.
+
+    On a kernel before contract 2.9.0 the check stays held after a redo, so
+    there the second half cannot be played.
+    """
+    monkeypatch.setenv("ANSWER", FAULT)
+    url, (repo, _) = running_kernel.url, _make_repo(tmp_path)
+    project = _seed(url, "mod", repo, CHECK, checked_card=ASKED_FOR)
+    builder = _agent(url, "mod-builder", project)
+    _build(builder, repo)
+    verifier = _reviewing(url, "mod", project, repo)
+
+    first = verifier.verify_one(max_asks=1)
+
+    again, _, _ = _build(builder, repo)
+    assert (first.status, (again.get("task") or {}).get("id")) == ("rejected", "mod-x")
+    assert "Return [] for an empty string" in str(again)
+    if verifier.agent.task is not None:
+        return
+    second = verifier.verify_one(max_asks=1)
+    review = second.to_json()["detail"]["review"]
+    assert (second.status, review["result"], len(review["faults"])) == (
+        "passed",
+        "objected",
+        1,
+    )
+    assert "same faults" in review["why"]
+    assert _parser_on_main(repo)
+
+
+def test_with_a_passing_test_the_objection_is_only_kept(
+    running_kernel: kernel_server.ServerUnderTest,
+    tmp_path: Path,
+    seen: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The card closes passed, with the fault in its evidence (marcus#975)."""
+    monkeypatch.setenv("ANSWER", FAULT)
+    url, (repo, _) = running_kernel.url, _make_repo(tmp_path)
+    (repo / "test_parser.py").write_text(
+        "from parser import parse\n\n\ndef test_two():\n"
+        "    assert parse('a,b') == ['a', 'b']\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "a test")
+    project = _seed(url, "keep", repo, CHECK, checked_card=ASKED_FOR)
+    _build(_agent(url, "keep-builder", project), repo)
+
+    outcome = _reviewing(url, "keep", project, repo).verify_one(max_asks=1)
+
+    review = outcome.to_json()["detail"]["review"]
+    assert (outcome.status, review["result"], review["tests"]) == (
+        "passed",
+        "objected",
+        "passed",
+    )
+    assert review["faults"][0]["remediation"] == "Return [] for an empty string."
+    asked = json.loads(seen.read_text())["stdin"]
+    assert "2. an empty string gives no parts" in asked
+
+
+def test_a_failing_test_sends_the_card_back_unread(
+    running_kernel: kernel_server.ServerUnderTest,
+    tmp_path: Path,
+    seen: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The card's own test decides, though the check command passes."""
+    monkeypatch.setenv("ANSWER", "VALIDATION RESULT: PASS")
+    url, (repo, _) = running_kernel.url, _make_repo(tmp_path)
+    (repo / "test_parser.py").write_text(
+        "from parser import parse\n\n\ndef test_none():\n"
+        "    assert parse('') == []\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "a test")
+    project = _seed(url, "tests", repo, CHECK, checked_card=ASKED_FOR)
+    builder = _agent(url, "tests-builder", project)
+    _build(builder, repo)
+
+    outcome = _reviewing(url, "tests", project, repo).verify_one(max_asks=1)
+
+    again = builder.pull(max_asks=1)
+    assert (outcome.status, (again.get("task") or {}).get("id"), seen.exists()) == (
+        "rejected",
+        "tests-x",
+        False,
+    )
+    assert "1 failed" in str(again)

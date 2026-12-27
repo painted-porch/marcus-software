@@ -17,7 +17,7 @@ They come from the kernel's files at ``5bedbaf3`` (painted-porch/marcus#973 and
 #974); ``claude_code`` is new. The kernel's tracker also sends a usage event for
 each repeated review, and an extension has no such channel.
 
-**Nothing here uses them yet.** The verifier runs the review next
-(painted-porch/marcus#975). Until the kernel stops doing it
+The verifier uses them through :mod:`marcus_software.review`, when it is started
+with ``--review`` (painted-porch/marcus#975). Until the kernel stops reviewing
 (painted-porch/marcus#976), a change to one copy belongs in the other too.
 """

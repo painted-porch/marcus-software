@@ -25,6 +25,7 @@ import json
 import logging
 import subprocess  # nosec B404 - a fixed argument list, no shell
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -83,6 +84,8 @@ class ClaudeCode:
         self._run = run
         self._sleep = sleep
         self._costs: List[Dict[str, Any]] = []
+        # Several questions can be asked at once.
+        self._lock = threading.Lock()
 
     def ask(self, prompt: str) -> str:
         """
@@ -132,7 +135,8 @@ class ClaudeCode:
             Records for the kernel's ``report_cost``, one for each answer and
             model. Those handed over are forgotten here.
         """
-        costs, self._costs = self._costs, []
+        with self._lock:
+            costs, self._costs = self._costs, []
         return costs
 
     def _ask_once(self, prompt: str) -> Tuple[str, str]:
@@ -167,7 +171,8 @@ class ClaudeCode:
         if result is None:
             said = (done.stderr or done.stdout).strip()[-300:]
             return "", f"exit status {done.returncode}: {said or 'it said nothing'}"
-        self._costs += _cost_records(result)
+        with self._lock:
+            self._costs += _cost_records(result)
         text = str(result.get("result") or "").strip()
         if done.returncode or result.get("is_error"):
             return "", text[-300:] or f"exit status {done.returncode}"

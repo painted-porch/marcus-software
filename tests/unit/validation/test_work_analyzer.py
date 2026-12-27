@@ -256,7 +256,7 @@ The implementation is complete and functional.
 
                 assert result.passed is True
                 assert len(result.issues) == 0
-                assert "Auto-passed" in result.ai_reasoning
+                assert result.objections == []
 
     def test_validate_implementation_task_no_source_files(
         self, analyzer: WorkAnalyzer, mock_task: Mock
@@ -385,18 +385,22 @@ VALIDATION RESULT: FAIL"""
         )
 
         assert (result.passed, run.called) == (passed, exit_code is not None)
+        objects = answer == self.FAULT and exit_code != 1
+        assert len(result.objections) == int(objects)
+        assert reviewer.ask.called is (exit_code != 1)
 
-    def test_no_answer_is_not_a_verdict(self, tmp_path: Path) -> None:
+    def test_no_answer_is_said_so(self, tmp_path: Path) -> None:
         """What to do when the model cannot be asked is the caller's to say."""
         (tmp_path / "app.py").write_text("x = 1\n")
         reviewer = Mock()
         reviewer.ask.side_effect = ReviewerUnavailable("not signed in")
         card = Mock(completion_criteria=["it works"], acceptance_criteria=[])
 
-        with pytest.raises(ReviewerUnavailable):
-            WorkAnalyzer(reviewer).validate_implementation_task(
-                card, Checkout(tmp_path)
-            )
+        result = WorkAnalyzer(reviewer).validate_implementation_task(
+            card, Checkout(tmp_path)
+        )
+
+        assert (result.unanswered, result.tests_passed) == ("not signed in", None)
 
 
 class TestGitDeltaEvidence:

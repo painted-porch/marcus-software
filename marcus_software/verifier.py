@@ -27,23 +27,35 @@ verifier puts the work on ``main`` (``marcus_software.landing``, marcus#968)
 and then closes the card with ``{"verdict": "passed", "checks": [...], ...}``.
 When a command fails, or the work conflicts with ``main``, it lands nothing
 and sends the builder's card back while it still holds its own (marcus#965).
-The verifier makes no model calls.
+
+With ``--review`` it also reviews an ``implement`` card's code, once the commands
+have passed (``marcus_software.review``, marcus#975): the card's own tests
+decide, and where it has none, a model does. What the card asks for is written
+on the verify card at setup, as ``checked_card``, from kernel contract 2.19.0.
+That is the only use of a model here, and it is off by default, because it uses
+somebody's Claude subscription.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import shutil
 import subprocess  # nosec B404 - the verifier runs git and the card's commands
 import sys
 import tempfile
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from marcus_software.commands import CheckResult, Runner, run_command
 from marcus_software.landing import LANDING_SUBJECT, MAIN, GitLanding, Lander
+from marcus_software.review import CodeReview, Review, Reviewing
+from marcus_software.validation.claude_code import REVIEW_MODEL, ClaudeCode
+
+logger = logging.getLogger(__name__)
 
 #: The check that follows a builder's implement card.
 VERIFY_TYPE = "verify"
@@ -66,6 +78,9 @@ ROLE = "verifier"
 SKILLS: Tuple[str, ...] = ("verify",)
 #: The verify card's input that lists the commands to run.
 COMMANDS_KEY = "verification_commands"
+#: The verify card's input that says what the card it checks asks for: its
+#: name, description, labels and criteria (marcus#975).
+ASKED_FOR_KEY = "checked_card"
 #: The prefix of the kernel's baseline keys (contract 2.8.0).
 BASELINE_PREFIX = "baseline_commit."
 #: Seconds one command may run.
@@ -128,6 +143,11 @@ class Plan:
     branch : str
         The branch the builder named, on which its card's start is recorded;
         empty when it named none.
+    checked : str
+        The card this one checks; empty when it names none.
+    asked_for : Optional[Dict[str, Any]]
+        What that card asks for, when setup wrote it here: its work can then
+        be reviewed (marcus#975).
     """
 
     card_id: str
@@ -135,6 +155,8 @@ class Plan:
     baseline: Optional[str]
     commands: Tuple[str, ...]
     branch: str = ""
+    checked: str = ""
+    asked_for: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +176,8 @@ class Verdict:
         Each command's run; empty when nothing could run.
     reasons : Tuple[str, ...]
         Why it did not pass; empty when it passed.
+    review : Optional[Review]
+        What the review of the code found; None when there was none.
     """
 
     passed: bool
@@ -161,6 +185,7 @@ class Verdict:
     baseline: Optional[str]
     checks: Tuple[CheckResult, ...]
     reasons: Tuple[str, ...]
+    review: Optional[Review] = None
 
     def to_evidence(self) -> Dict[str, Any]:
         """Return the verdict as the close's evidence."""
@@ -170,6 +195,7 @@ class Verdict:
             "commit": self.commit,
             "baseline": self.baseline,
             "reasons": list(self.reasons),
+            **({"review": self.review.to_evidence()} if self.review else {}),
         }
 
 
@@ -239,12 +265,20 @@ def plan_for(task: Dict[str, Any]) -> Plan:
                 f"the {name} {ref!r} would be read by git as an option",
                 fault="builder" if name == "commit" else "setup",
             )
+    # Only an implement card's work is reviewed. The handoff carries this key
+    # down to the cards after it as well, so another check can hold one that is
+    # not its own; a verify card's was written on it at setup and stays.
+    asked_for = (
+        inputs.get(ASKED_FOR_KEY) if task.get("task_type") == VERIFY_TYPE else None
+    )
     return Plan(
         str(task.get("id", "")),
         commit.strip(),
         baseline,
         tuple(c.strip() for c in commands),
         branch.strip() if isinstance(branch, str) else "",
+        implement_card_of(task) or "",
+        asked_for if isinstance(asked_for, dict) else None,
     )
 
 
@@ -271,6 +305,9 @@ class Git(Protocol):
 
     def remove_worktree(self, repo: Path, where: Path) -> None:
         """Remove the worktree at ``where``."""
+
+    def folder_of(self, repo: Path, branch: str) -> Optional[Path]:
+        """Return the folder a branch is checked out in, or None."""
 
 
 class RealGit:
@@ -417,6 +454,44 @@ class RealGit:
         shutil.rmtree(where, ignore_errors=True)
         self._git(repo, "worktree", "prune")
 
+    def folder_of(self, repo: Path, branch: str) -> Optional[Path]:
+        """Return the folder a branch is checked out in, or None."""
+        folder: Optional[str] = None
+        for line in self._git(
+            repo, "worktree", "list", "--porcelain"
+        ).stdout.splitlines():
+            if line.startswith("worktree "):
+                folder = line[len("worktree ") :]
+            elif line == f"branch refs/heads/{branch}" and folder is not None:
+                return Path(folder)
+        return None
+
+
+def lend_packages(where: Path, builder: Optional[Path]) -> None:
+    """
+    Let a JavaScript project's tests find the packages its builder installed.
+
+    The checkout is new, so nothing is installed in it unless a command did
+    that. The builder's packages are linked, never copied or written to: the
+    commands have run by then, and only tests follow.
+
+    Parameters
+    ----------
+    where : Path
+        The checkout.
+    builder : Optional[Path]
+        The builder's own folder, when it is known.
+    """
+    packages = where / "node_modules"
+    if (
+        builder is None
+        or packages.exists()
+        or not (where / "package.json").exists()
+        or not (builder / "node_modules").is_dir()
+    ):
+        return
+    packages.symlink_to((builder / "node_modules").resolve(), target_is_directory=True)
+
 
 def check_work(
     repo: Path,
@@ -425,6 +500,7 @@ def check_work(
     git: Optional[Git] = None,
     run: Runner = run_command,
     timeout: float = COMMAND_TIMEOUT,
+    reviewing: Optional[Reviewing] = None,
 ) -> Verdict:
     """
     Check one card's work: the builder's commit, then every command at it.
@@ -441,12 +517,15 @@ def check_work(
         How a command is run; tests pass a stand-in.
     timeout : float
         Seconds each command may run.
+    reviewing : Optional[Reviewing]
+        What reviews the code, once every command has passed; none by default.
 
     Returns
     -------
     Verdict
         Passed only when the commit holds the builder's own work since its
-        card started and every command exited 0. Its baseline is that start:
+        card started, every command exited 0, and the review does not send it
+        back. Its baseline is that start:
         the launcher's record of it, else the kernel's (on a kernel that
         still sends one), else where the work left ``main``.
     """
@@ -496,12 +575,19 @@ def check_work(
             )
         for command in plan.commands:
             checks.append(run(command, where, timeout))
+        failed = tuple(
+            f"{c.command!r} exited {c.exit_code}" for c in checks if c.exit_code != 0
+        )
+        review: Optional[Review] = None
+        if reviewing is not None and plan.asked_for is not None and not failed:
+            lend_packages(where, git.folder_of(repo, plan.branch))
+            review = reviewing.review(
+                where, baseline, plan.checked or plan.card_id, plan.asked_for
+            )
+            failed = tuple(review.reasons()) if review is not None else ()
     finally:
         git.remove_worktree(repo, where)
-    failed = tuple(
-        f"{c.command!r} exited {c.exit_code}" for c in checks if c.exit_code != 0
-    )
-    return Verdict(not failed, commit, baseline, tuple(checks), failed)
+    return Verdict(not failed, commit, baseline, tuple(checks), failed, review)
 
 
 def named_card_of(task: Dict[str, Any]) -> Optional[str]:
@@ -612,6 +698,18 @@ class Outcome:
 STOPPING = ("drained", "error", "not_a_verify_card", "holding", "cannot_land")
 
 
+def _said(review: Review) -> str:
+    """Return what a review came to, in one sentence for the card's close."""
+    if review.result == "not_done":
+        return f"Nobody reviewed the code: {review.why}."
+    if review.result == "objected":
+        return (
+            f"The review found {len(review.faults)} faults, which are in the "
+            f"evidence; it does not decide, because {review.why}."
+        )
+    return "The review found no fault."
+
+
 class Verifier:
     """
     Pull verify cards, land the good work on ``main`` and send the rest back.
@@ -626,6 +724,9 @@ class Verifier:
         How one card's work is checked; ``check_work`` by default.
     lander : Optional[Lander]
         How passing work reaches ``main``; ``GitLanding`` by default.
+    take_costs : Callable[[], List[Dict[str, Any]]]
+        Hands over what the check spent on models, for the board's ledger;
+        nothing by default, since a check without a review spends nothing.
     """
 
     def __init__(
@@ -634,8 +735,10 @@ class Verifier:
         repo: Path,
         check: Callable[[Path, Plan], Verdict] = check_work,
         lander: Optional[Lander] = None,
+        take_costs: Callable[[], List[Dict[str, Any]]] = list,
     ) -> None:
         self.agent = agent
+        self.take_costs = take_costs
         self.repo = repo
         self.check = check
         self.lander: Lander = (
@@ -685,6 +788,7 @@ class Verifier:
                 card_id, f"The card cannot be verified as it was set up: {error}"
             )
         verdict = self.check(self.repo, plan)
+        self._report_costs(card_id)
         card = implement_card_of(task) or str(card_id)
         if not verdict.passed:
             self.lander.remember_rejected(card, verdict.baseline, verdict.commit)
@@ -723,14 +827,38 @@ class Verifier:
             if verdict.checks
             else "No check command was set for this card. There is work at"
         )
+        reviewed = f" {_said(verdict.review)}" if verdict.review else ""
         reply = self.agent.report(
             "completed",
-            f"{ran} {verdict.commit}; {landing.status.replace('_', ' ')} on main.",
+            f"{ran} {verdict.commit}; {landing.status.replace('_', ' ')} on main."
+            f"{reviewed}",
             evidence=evidence,
         )
         if reply.get("success") is False:
             return Outcome("error", card_id, reply)
         return Outcome("passed", card_id, evidence)
+
+    def _report_costs(self, card_id: Optional[str]) -> None:
+        """
+        Put what the check spent on the board's ledger, against this card.
+
+        It is reported while the card is held, since the board charges a card
+        only for the agent that holds it. A ledger that cannot be written to
+        is logged, and is no reason to lose a verdict.
+        """
+        costs = self.take_costs()
+        if not costs:
+            return
+        call = {"agent_id": self.agent.agent_id, "task_id": card_id, "cost": costs}
+        try:
+            reply = self.agent.board("report_cost", call)
+        except Exception as error:  # noqa: BLE001 - see above
+            logger.warning(
+                "The cost of reviewing %s was not reported: %s", card_id, error
+            )
+            return
+        if reply.get("success") is False:
+            logger.warning("The cost of reviewing %s was refused: %s", card_id, reply)
 
     def _send_back(
         self,
@@ -895,6 +1023,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--max-asks", type=int, default=None)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--review",
+        action="store_true",
+        help="also review each implement card's code: run its own tests, and ask a "
+        "model through Claude Code (uses your Claude subscription)",
+    )
+    parser.add_argument(
+        "--review-model", default=REVIEW_MODEL, help="the model that reviews"
+    )
     args = parser.parse_args(argv)
     agent = open_agent(
         args.url, args.agent_id, args.project_id, role=ROLE, skills=SKILLS
@@ -903,7 +1040,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     def print_line(outcome: Outcome) -> None:
         print(json.dumps(outcome.to_json(), default=str), flush=True)
 
-    outcomes = Verifier(agent, args.repo.resolve()).run(
+    if args.review:
+        review = CodeReview(ClaudeCode(model=args.review_model))
+        worker = Verifier(
+            agent,
+            args.repo.resolve(),
+            check=partial(check_work, reviewing=review),
+            take_costs=review.take_costs,
+        )
+    else:
+        worker = Verifier(agent, args.repo.resolve())
+    outcomes = worker.run(
         max_asks=args.max_asks, limit=args.limit, on_outcome=print_line
     )
     good = {"passed", "retry", "drained"}
