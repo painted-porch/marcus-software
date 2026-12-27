@@ -41,13 +41,14 @@ import os
 import re
 import shlex
 import subprocess  # nosec B404 - git, and the project's own tests
-import time
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple
 
 from marcus_software.commands import CheckResult, run_command
+from marcus_software.validation.claude_code import ReviewerUnavailable
 from marcus_software.validation.validation_models import (
     SourceFile,
     ValidationIssue,
@@ -61,6 +62,8 @@ logger = logging.getLogger(__name__)
 #: Criteria put to the reviewer in one request. A card can carry 38; asked
 #: about 31 at once, a model passed faults it caught when asked about 9 (#1167).
 CRITERIA_PER_REVIEW = 10
+#: Questions about one card that are put at the same time.
+QUESTIONS_AT_ONCE = 4
 #: Seconds the tests of one card may take.
 TEST_TIMEOUT = 30.0
 #: Characters of what they print that are read for the reason they failed.
@@ -77,8 +80,6 @@ _TEST_FILE = re.compile(
     r"(^|/)(test_[^/]*|[^/]*_test)\.py$|\.(test|spec)\.[jt]sx?$"
     r"|(^|/)__tests__/.*\.[jt]sx?$"
 )
-#: What makes the name of a test out of the name of what it tests.
-_TEST_NAME = re.compile(r"^test_|_test$|\.(test|spec)$")
 #: Folders that say "tests here" and nothing about the source.
 _TEST_FOLDERS = frozenset(
     {"tests", "test", "__tests__", "spec", "unit", "implementation"}
@@ -107,7 +108,14 @@ def _goes_with(test: Path, source: Path) -> bool:
         return True
     if (test.suffix == ".py") != (source.suffix == ".py"):
         return False
-    if _TEST_NAME.sub("", test.stem) != source.stem:
+    name = source.stem
+    if source.suffix == ".py":
+        named_after = {f"test_{name}", f"{name}_test"}
+    else:
+        named_after = {f"{name}.test", f"{name}.spec"}
+        if "__tests__" in test.parts:
+            named_after.add(name)
+    if test.stem not in named_after:
         return False
     place = [part for part in test.parent.parts if part not in _TEST_FOLDERS]
     home = [part for part in source.parent.parts if part not in _TEST_FOLDERS]
@@ -118,7 +126,10 @@ class Reviewer(Protocol):
     """A model that reads a question and answers it."""
 
     def ask(self, prompt: str) -> str:
-        """Return the model's answer, or raise when it gives none."""
+        """Return the model's answer, or raise ``ReviewerUnavailable``.
+
+        It is called from several threads at once.
+        """
 
 
 @dataclass(frozen=True)
@@ -292,21 +303,16 @@ class WorkAnalyzer:
         Returns
         -------
         ValidationResult
-            Whether it passed, and the faults when it did not.
-
-        Raises
-        ------
-        Exception
-            Whatever the reviewer raises when it gives no answer. A review
-            that did not happen is neither a pass nor a failure, so what to
-            do then is the caller's decision.
+            Whether it passed, and the faults when it did not; how its tests
+            ended; every fault the model found; and why, when it gave no
+            answer. Such a card has passed as far as anybody could tell, and
+            what to do then is the caller's decision.
         """
-        start_time = time.time()
         logger.info(f"Starting validation for task {task.id} ({task.name})")
 
         evidence = self.gather_evidence(task, checkout)
 
-        # Check if no source files discovered (immediate failure) --
+        # Check if the builder changed no file at all (immediate failure) --
         # unless the project's own ADR-0013 K2 registration declares
         # this task type as not requiring a source tree at all
         # (K3, issue #798): a board-only project (Minecraft, an ops
@@ -336,6 +342,20 @@ class WorkAnalyzer:
                     ),
                     validation_time=datetime.utcnow(),
                 )
+            changed = self._get_git_delta_files(
+                evidence.project_root, checkout.baseline
+            )
+            if changed:
+                # A schema, a script, settings, or code that was removed: the
+                # work is there, and it is only this review that cannot read it.
+                names = ", ".join(changed[:5]) + (", ..." if changed[5:] else "")
+                return ValidationResult(
+                    passed=True,
+                    issues=[],
+                    ai_reasoning="Not reviewed",
+                    validation_time=datetime.utcnow(),
+                    unanswered=f"the review can read no changed file: {names}",
+                )
             logger.warning(
                 f"No source files found for task {task.id} in {evidence.project_root}"
             )
@@ -354,127 +374,49 @@ class WorkAnalyzer:
                 validation_time=datetime.utcnow(),
             )
 
-        # Run runtime tests and LLM review INDEPENDENTLY. Previously
-        # the LLM source review gated the runtime tests — if the LLM
-        # hallucinated a violation, tests never ran and correct
-        # implementations were blocked. New semantics (Kaia review,
-        # experiment 67 post-mortem):
+        # Who is believed (experiment 67 of painted-porch/marcus):
         #
-        #   Tests pass + LLM pass      → PASS
-        #   Tests pass + LLM fail      → PASS with advisory (LLM is
-        #                                 logged but non-blocking —
-        #                                 tests are authoritative on
-        #                                 behavior)
-        #   Tests fail + LLM pass      → FAIL (tests are ground truth)
-        #   Tests fail + LLM fail      → FAIL
-        #   No tests available + LLM   → LLM is authoritative (there
-        #                                 is no ground truth to defer
-        #                                 to)
+        #   the tests failed             -> it does not pass
+        #   they passed, a model objects -> it passes, the objection is kept
+        #   there were none to run       -> the model decides
         #
-        # Runtime tests are ground truth for behavior. LLM review is
-        # structural evidence gathering that can catch missing files,
-        # TODO markers, and empty implementations — but it is not
-        # authoritative on functional correctness.
-        logger.debug(f"Running runtime tests for task {task.id}")
-        runtime_result = self._validate_runtime(task, evidence)
+        # Tests are the ground truth of what code does. A model reads it, and
+        # can be wrong; it once held up good work that its tests showed.
+        tests = self._validate_runtime(task, evidence)
+        if tests.executed and not tests.passed:
+            # The builder has to come back anyway, so the model is not asked.
+            logger.warning("The tests of card %s fail", task.id)
+            return replace(tests, tests_passed=False)
 
-        logger.debug(f"Calling AI validator for task {task.id}")
-        llm_result = self._read_answers(self._validate_with_ai(task, evidence))
-
-        # If LLM says "fail" but provides zero issues, treat as pass
-        # (the LLM couldn't articulate what's wrong, so nothing is wrong)
-        if not llm_result.passed and len(llm_result.issues) == 0:
-            logger.info(
-                f"LLM returned fail with 0 issues for task {task.id} "
-                f"- treating as pass (no actionable issues found)"
+        try:
+            opinion = self._read_answers(self._validate_with_ai(task, evidence))
+        except ReviewerUnavailable as error:
+            logger.warning("Nobody reviewed card %s: %s", task.id, error)
+            return replace(
+                tests,
+                tests_passed=True if tests.executed else None,
+                unanswered=str(error),
             )
-            llm_result = ValidationResult(
-                passed=True,
-                issues=[],
-                ai_reasoning=(
-                    f"Auto-passed: LLM indicated failure but provided "
-                    f"no specific issues. Original: {llm_result.ai_reasoning}"
-                ),
-                validation_time=datetime.utcnow(),
-            )
-
-        # Verify LLM citations against actual file content.
-        # Hallucinated file:line references get dropped, which may
-        # flip a FAIL to PASS when all issues were confabulated.
-        llm_result = self._verify_citations(llm_result, evidence, task.id)
-
-        # Determine whether runtime tests are the ground-truth
-        # signal. Codex P1 on PR #337: the previous implementation
-        # inferred this from test-file existence via
-        # _discover_task_tests, which gave a false positive when
-        # test files existed but no runner was detected (skip
-        # returning passed=True with nothing actually executed). We
-        # now trust the executed flag set by _validate_runtime,
-        # which is True only when a runner was invoked and finished
-        # (pass, fail, timeout, or subprocess error — all real
-        # execution events).
-        runtime_tests_ran = runtime_result.executed
-
-        # Apply merge semantics.
-        if runtime_tests_ran:
-            if runtime_result.passed:
-                # Tests are authoritative and passed. LLM review
-                # becomes advisory: log any issues but do NOT block.
-                if not llm_result.passed:
-                    logger.warning(
-                        f"Tests PASSED but LLM flagged "
-                        f"{len(llm_result.issues)} issue(s) for task "
-                        f"{task.id} — treating as advisory since "
-                        f"tests are the behavioral ground truth. "
-                        f"Advisory issues: "
-                        f"{[i.issue[:80] for i in llm_result.issues]}"
-                    )
-                result = ValidationResult(
-                    passed=True,
-                    issues=[],
-                    ai_reasoning=(
-                        f"Runtime tests passed (authoritative). "
-                        f"LLM review: {llm_result.ai_reasoning[:200]}"
-                    ),
-                    validation_time=datetime.utcnow(),
-                )
-            else:
-                # Tests failed → FAIL regardless of LLM opinion.
-                # Merge LLM's issues (structural) with test failures
-                # (behavioral) for complete remediation context.
-                result = ValidationResult(
-                    passed=False,
-                    issues=runtime_result.issues + llm_result.issues,
-                    ai_reasoning=(
-                        f"Runtime tests FAILED: "
-                        f"{runtime_result.ai_reasoning[-300:]}"
-                    ),
-                    validation_time=datetime.utcnow(),
-                )
-        else:
-            # No task-scoped runtime tests available. LLM review is
-            # the only signal we have, so it becomes authoritative.
-            if not llm_result.passed:
-                logger.warning(
-                    f"No runtime tests for task {task.id} — LLM "
-                    f"review is authoritative and reported "
-                    f"{len(llm_result.issues)} issue(s)"
-                )
-            result = llm_result
-
-        duration_ms = int((time.time() - start_time) * 1000)
-        if result.passed:
-            logger.info(
-                f"Validation PASSED for task {task.id} ({task.name}) "
-                f"in {duration_ms}ms"
-            )
-        else:
-            logger.warning(
-                f"Validation FAILED for task {task.id} ({task.name}) "
-                f"- {len(result.issues)} issue(s) found in {duration_ms}ms"
-            )
-
-        return result
+        # A fault that quotes code which is not there is invented, and an
+        # answer that says FAIL and names no fault gives a builder nothing to
+        # do. Neither counts.
+        opinion = self._verify_citations(opinion, evidence, task.id)
+        faults = opinion.issues
+        passed = tests.executed or not faults
+        logger.info(
+            "Card %s: %s; the model found %d faults",
+            task.id,
+            "its tests pass" if tests.executed else "it has no tests to run",
+            len(faults),
+        )
+        return replace(
+            opinion,
+            passed=passed,
+            issues=[] if passed else faults,
+            executed=tests.executed,
+            tests_passed=True if tests.executed else None,
+            objections=faults,
+        )
 
     def _get_git_delta_files(
         self, project_root: str, baseline: Optional[str]
@@ -991,8 +933,8 @@ class WorkAnalyzer:
 
         Notes
         -----
-        A long list is reviewed ``CRITERIA_PER_REVIEW`` at a time, one request
-        after another.
+        A long list is reviewed ``CRITERIA_PER_REVIEW`` at a time, in several
+        questions at once.
         """
         # Early pass: no specific criteria → LLM has nothing to check and
         # will hallucinate issues.  Returning a canned PASS response avoids
@@ -1030,15 +972,16 @@ Focus on FUNCTIONALITY, not understanding. Code must WORK, not just exist.
 
 """
 
-        return [
-            self._reviewer.ask(
-                system_instructions
-                + self._build_validation_prompt(
-                    task, evidence, criteria[start : start + CRITERIA_PER_REVIEW], start
-                ),
+        questions = [
+            system_instructions
+            + self._build_validation_prompt(
+                task, evidence, criteria[start : start + CRITERIA_PER_REVIEW], start
             )
             for start in range(0, len(criteria), CRITERIA_PER_REVIEW)
         ]
+        # Side by side: a model that thinks takes a minute for each.
+        with ThreadPoolExecutor(max_workers=QUESTIONS_AT_ONCE) as pool:
+            return list(pool.map(self._reviewer.ask, questions))
 
     def _extract_criteria(self, task: Any) -> List[str]:
         """Return everything a card asks for, as one flat list.

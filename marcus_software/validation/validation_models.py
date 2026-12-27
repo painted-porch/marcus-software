@@ -180,6 +180,12 @@ class ValidationResult:
         decide which signal is authoritative — a skipped runner must
         not be treated as ground truth just because its pass-through
         result happens to say ``passed=True``.
+    tests_passed : bool | None
+        How the card's own tests ended; None when it had none to run.
+    objections : list[ValidationIssue]
+        Every fault the model found, whether or not it decided the verdict.
+    unanswered : str
+        Why the model gave no answer; empty when it did, or was not asked.
     """
 
     passed: bool
@@ -187,6 +193,9 @@ class ValidationResult:
     ai_reasoning: str
     validation_time: datetime = field(default_factory=lambda: datetime.utcnow())
     executed: bool = False
+    tests_passed: bool | None = None
+    objections: list[ValidationIssue] = field(default_factory=list)
+    unanswered: str = ""
 
     def has_critical_issues(self) -> bool:
         """Check if any critical issues exist.

@@ -28,7 +28,7 @@ It holds the frame the moved code has to fit (one module that talks to the kerne
 | The reader of a Claude Code session log, and the parsers it uses | `marcus_software/transcript_reader.py`, `marcus_software/worker_intent.py` |
 | The verifier, which claims "verify" and "verify-product" cards, passes good work and sends failed work back | `marcus_software/verifier.py` |
 | The landing, which puts checked work on `main` | `marcus_software/landing.py` |
-| The review of a builder's code: it runs the tests that go with the card's files, and asks a model, through Claude Code, whether the code does what the card asks for. **The verifier does not use it yet** | `marcus_software/validation/` |
+| The review of a builder's code: it runs the tests that go with the card's files, and asks a model, through Claude Code, whether the code does what the card asks for. The verifier uses it when started with `--review` | `marcus_software/review.py`, `marcus_software/validation/` |
 | Running one shell command to its end, for the verifier and the review | `marcus_software/commands.py` |
 
 What arrives, in the order the kernel's plan gives it:
@@ -88,7 +88,7 @@ Work already on `main` that the builder only took in is not its own; a merge cou
 The kernel closes a card without looking at git (from contract 2.14.0), so this is where a builder that committed nothing is caught.
 The reason names `refs/marcus/leftover/`, where the launcher keeps files a session left uncommitted.
 When every command exits 0 it puts the work on `main` (below), then closes the card with `{"verdict": "passed", "checks": [...], "commit": ..., "baseline": ..., "landing": ...}`; each check records the command, its exit code, its time and the end of its output.
-It makes no model calls.
+It makes no model calls unless it is started with `--review` (below).
 
 It takes four kinds of check card, one for each kind of card a builder works on:
 
@@ -109,6 +109,29 @@ The kernel allows three redos of a card; when it refuses a fourth, the verifier 
 A card whose builder named no commit is sent back the same way; a card set up without its commands is declined, since no redo can fix that.
 On a kernel before 2.9.0 the redo is sent, but the `verify` card stays held until its claim lapses.
 It registers with the role `verifier`; a project should offer its other cards only to builders (`offered_to_roles`, kernel contract 2.7.0), because no kernel tool lets an agent hand back a card it was offered.
+
+#### Reviewing the code
+
+Started with `--review`, the verifier also reviews the code of an `implement` card once every command has passed ([#975](https://github.com/painted-porch/marcus/issues/975)).
+It needs the input `checked_card` on the `verify` card: the name, description, labels and criteria of the card it checks, written by setup (kernel contract 2.19.0 and later).
+Without it nothing is reviewed.
+
+| The card's own tests | The model | The work |
+| --- | --- | --- |
+| fail | is not asked | goes back |
+| pass | finds a fault | passes; the fault is in the close's evidence |
+| there are none | finds a fault | goes back, at most twice, and not twice for the same fault |
+| pass, or there are none | cannot be asked | passes; the evidence says that nobody reviewed it |
+
+Work in files the review cannot read (SQL, shell scripts, settings), or that only removes code, passes in the same way as when the model cannot be asked.
+
+A model's word alone never ends a card: the kernel gives a card up after three redos, with everything that waits for it.
+So when no redo is left and only the model objects, the work passes and the evidence says why.
+The close's `review` field holds `result` (`clear`, `objected` or `not_done`), `tests` (`passed` or `none`), `faults` and `why`.
+
+The model is asked through Claude Code, so `claude` must be installed and signed in, and the review uses that subscription.
+`--review-model` chooses the model; the default is `claude-haiku-4-5`.
+What it spent is reported to the kernel with `report_cost`, against the `verify` card.
 
 #### Putting the work on `main`
 

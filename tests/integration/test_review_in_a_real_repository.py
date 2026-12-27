@@ -6,9 +6,7 @@ The review of a builder's code with real programs: git, pytest, and a stand-in
 from __future__ import annotations
 
 import json
-import os
 import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -96,6 +94,46 @@ class TestWhichFilesAreTheBuilders:
 
         assert read(checked_out(repo, builder, start)) == []
 
+    @pytest.mark.parametrize("name", ["schema.sql", "deploy.sh", "settings.yaml"])
+    def test_work_it_cannot_read_is_not_a_fault(
+        self, repo: Path, builder: Path, name: str
+    ) -> None:
+        """The builder did its card in a kind of file the review does not read."""
+        commit(builder, name)
+
+        result = WorkAnalyzer(ClaudeCode()).validate_implementation_task(
+            CARD, checked_out(repo, builder)
+        )
+
+        assert (result.passed, result.issues, name in result.unanswered) == (
+            True,
+            [],
+            True,
+        )
+
+    def test_a_deletion_is_not_a_fault(self, repo: Path, builder: Path) -> None:
+        """A card can ask for code to be removed."""
+        git(builder, "rm", "-q", "start.py")
+        git(builder, "commit", "-q", "-m", "gone")
+
+        result = WorkAnalyzer(ClaudeCode()).validate_implementation_task(
+            CARD, checked_out(repo, builder)
+        )
+
+        assert (result.passed, "start.py" in result.unanswered) == (True, True)
+
+    def test_a_builder_that_changed_nothing_does_not_pass(
+        self, repo: Path, builder: Path
+    ) -> None:
+        """No work is not the same as work nobody can read."""
+        start = git(repo, "rev-parse", "main")
+
+        result = WorkAnalyzer(ClaudeCode()).validate_implementation_task(
+            CARD, checked_out(repo, builder, start)
+        )
+
+        assert (result.passed, result.unanswered) == (False, "")
+
     def test_work_already_on_main_is_measured_from_its_start(
         self, repo: Path, builder: Path
     ) -> None:
@@ -113,34 +151,8 @@ class TestWhichFilesAreTheBuilders:
         assert read(checked_out(repo, builder)) == ["start.py"]
 
 
-FAKE = """#!{python}
-import json, os, sys
-with open(os.environ["SEEN"], "w") as out:
-    json.dump({{"argv": sys.argv[1:], "stdin": sys.stdin.read(), "files": os.listdir()}}, out)
-print("A new version is available.")
-print(json.dumps({{"type": "result", "is_error": False, "session_id": "s",
-    "result": os.environ["ANSWER"], "modelUsage": {{"m": {{"inputTokens": 1, "outputTokens": 1}}}}}}))
-"""
-
-
 class TestTheWholeReview:
     """From a commit to a verdict, with the stand-in for the model."""
-
-    @pytest.fixture
-    def seen(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-        """Put the stand-in first on the PATH; return where it writes."""
-        folder = tmp_path / "bin"
-        folder.mkdir()
-        (folder / "claude").write_text(FAKE.format(python=sys.executable))
-        (folder / "claude").chmod(0o755)
-        monkeypatch.setenv(
-            "PATH",
-            os.pathsep.join(
-                [str(folder), str(Path(sys.executable).parent), os.environ["PATH"]]
-            ),
-        )
-        monkeypatch.setenv("SEEN", str(tmp_path / "seen.json"))
-        return tmp_path / "seen.json"
 
     @pytest.mark.parametrize(("quoted", "passed"), [("a - b", False), ("a * b", True)])
     def test_a_fault_counts_when_the_code_says_so(
@@ -228,7 +240,7 @@ class TestTheWholeReview:
             CARD, checked_out(repo, builder)
         )
 
-        assert (result.passed, "tests passed" in result.ai_reasoning) == (
+        assert (result.passed, result.tests_passed) == (
             passed,
             passed,
         ), result.ai_reasoning

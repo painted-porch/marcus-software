@@ -20,6 +20,7 @@ and fails in CI, where a skipped live check would look like a passed one.
 """
 
 import os
+import sys
 from pathlib import Path
 from typing import Iterator
 
@@ -30,6 +31,17 @@ CHECKOUT_VARIABLE = "MARCUS_CHECKOUT"
 PYTHON_VARIABLE = "MARCUS_KERNEL_PYTHON"
 #: Seconds to wait for the server to answer; a cold CI machine needs most of it.
 STARTUP_SECONDS = 120.0
+
+#: Stands in for Claude Code: writes down how it was called, and answers with
+#: what the test put in ``ANSWER``. No model is asked.
+FAKE_CLAUDE = """#!{python}
+import json, os, sys
+with open(os.environ["SEEN"], "w") as out:
+    json.dump({{"argv": sys.argv[1:], "stdin": sys.stdin.read(), "files": os.listdir()}}, out)
+print("A new version is available.")
+print(json.dumps({{"type": "result", "is_error": False, "session_id": "s",
+    "result": os.environ["ANSWER"], "modelUsage": {{"m": {{"inputTokens": 1, "outputTokens": 1}}}}}}))
+"""
 
 
 @pytest.fixture(scope="module")
@@ -70,3 +82,16 @@ def running_kernel(
         yield under_test
     finally:
         under_test.stop()
+
+
+@pytest.fixture
+def seen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Put the stand-in for ``claude`` first on the PATH; return where it writes."""
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    (folder / "claude").write_text(FAKE_CLAUDE.format(python=sys.executable))
+    (folder / "claude").chmod(0o755)
+    path = [str(folder), str(Path(sys.executable).parent), os.environ["PATH"]]
+    monkeypatch.setenv("PATH", os.pathsep.join(path))
+    monkeypatch.setenv("SEEN", str(tmp_path / "seen.json"))
+    return tmp_path / "seen.json"

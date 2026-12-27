@@ -7,6 +7,7 @@ fresh worktree, and closes the card with a passing verdict and the checks it
 ran. Git, the commands and the board are all stand-ins here.
 """
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import patch
@@ -15,6 +16,11 @@ import pytest
 
 from marcus_software import verifier
 from marcus_software.landing import Landing
+from marcus_software.review import Review
+from marcus_software.validation.validation_models import (
+    ValidationIssue,
+    ValidationSeverity,
+)
 from marcus_software.verifier import (
     CheckResult,
     Plan,
@@ -54,7 +60,7 @@ class TestPlanFor:
         )
 
         assert plan_for(task) == Plan(
-            "y", HEAD, BASE, ("pytest -q", "ruff check ."), "marcus/builder"
+            "y", HEAD, BASE, ("pytest -q", "ruff check ."), "marcus/builder", "x"
         )
 
     def test_the_branch_stands_in_when_no_commit_is_given(self) -> None:
@@ -175,6 +181,7 @@ class FakeGit:
         self.ancestors = ancestors if ancestors is not None else [(BASE, HEAD)]
         self.checked_out: List[str] = []
         self.removed: List[Path] = []
+        self.folders: Dict[str, Path] = {}
 
     def resolve(self, repo: Path, ref: str) -> Optional[str]:
         return self.refs.get(ref)
@@ -196,6 +203,9 @@ class FakeGit:
 
     def remove_worktree(self, repo: Path, where: Path) -> None:
         self.removed.append(where)
+
+    def folder_of(self, repo: Path, branch: str) -> Optional[Path]:
+        return self.folders.get(branch)
 
 
 def _runner(exit_codes: Dict[str, int]) -> Any:
@@ -1014,3 +1024,296 @@ class TestEveryBuildersCardLands:
             [],
             True,
         )
+
+
+ASKED_FOR = {"name": "Build the parser", "labels": ["implement"]}
+
+
+class FakeReview:
+    """Gives one review, and records when and of what it was asked."""
+
+    def __init__(self, review: Optional[Review] = None) -> None:
+        self.answer = review
+        self.asked: List[Tuple[Optional[str], str, Dict[str, Any]]] = []
+        self.packages: List[bool] = []
+
+    def review(
+        self, root: Path, baseline: Optional[str], card_id: str, card: Dict[str, Any]
+    ) -> Optional[Review]:
+        self.asked.append((baseline, card_id, card))
+        self.packages.append((root / "node_modules" / "jest").exists())
+        return self.answer
+
+    def take_costs(self) -> List[Dict[str, Any]]:
+        return []
+
+
+FAULT = ValidationIssue(
+    severity=ValidationSeverity.CRITICAL,
+    issue="It does not split",
+    evidence="parser.py:2",
+    remediation="Split it",
+    criterion="c",
+)
+OBJECTED = Review("objected", "none", (FAULT,), sends_back=True)
+OVERRULED = Review("objected", "passed", (FAULT,), why="its tests pass")
+
+
+class TestTheReview:
+    """A verify card that says what its card asks for has the code reviewed."""
+
+    def _check(
+        self, tmp_path: Path, review: FakeReview, code: int = 0, **inputs: Any
+    ) -> Verdict:
+        """Check one card whose one command ends with ``code``."""
+        plan = plan_for(
+            _verify_task(
+                **{
+                    "verification_commands": ["pytest"],
+                    "commit": HEAD,
+                    "branch": "marcus/a",
+                    "implement_card": "x",
+                    "baseline_commit.x": BASE,
+                    "checked_card": ASKED_FOR,
+                }
+                | inputs
+            )
+        )
+        return check_work(
+            tmp_path,
+            plan,
+            git=FakeGit(),
+            run=_runner({"pytest": code}),
+            reviewing=review,
+        )
+
+    def test_it_is_asked_about_the_builders_card(self, tmp_path: Path) -> None:
+        """With the commit its work starts from, and what setup wrote."""
+        review = FakeReview()
+
+        self._check(tmp_path, review)
+
+        assert review.asked == [(BASE, "x", ASKED_FOR)]
+
+    def test_a_failed_command_needs_no_review(self, tmp_path: Path) -> None:
+        """The work goes back anyway, and a model costs something."""
+        review = FakeReview()
+
+        verdict = self._check(tmp_path, review, code=1)
+
+        assert (verdict.passed, review.asked) == (False, [])
+
+    def test_a_board_that_does_not_say_what_was_asked_has_none(
+        self, tmp_path: Path
+    ) -> None:
+        """A kernel from before contract 2.19.0 does not write it."""
+        review = FakeReview()
+
+        verdict = self._check(tmp_path, review, checked_card=None)
+
+        assert (verdict.passed, review.asked) == (True, [])
+
+    @pytest.mark.parametrize(
+        ("answer", "passed", "reasons"),
+        [
+            (OBJECTED, False, 1),
+            (OVERRULED, True, 0),
+            (None, True, 0),
+        ],
+    )
+    def test_what_it_says_is_the_verdict(
+        self, tmp_path: Path, answer: Optional[Review], passed: bool, reasons: int
+    ) -> None:
+        """And its findings are in the evidence either way."""
+        verdict = self._check(tmp_path, FakeReview(answer))
+
+        assert (verdict.passed, len(verdict.reasons)) == (passed, reasons)
+        assert verdict.to_evidence().get("review") == (
+            answer.to_evidence() if answer else None
+        )
+
+    def test_only_implement_cards_are_reviewed(self) -> None:
+        """The handoff carries the key down to the checks of other cards."""
+        task = _product_task(
+            verification_commands=[], commit=HEAD, checked_card=ASKED_FOR
+        )
+
+        assert plan_for(task).asked_for is None
+
+    def test_the_builders_packages_are_lent(self, tmp_path: Path) -> None:
+        """A new checkout has none, and every JavaScript test would fail."""
+        builder = tmp_path / "builder"
+        (builder / "node_modules" / "jest").mkdir(parents=True)
+        git = FakeGit()
+        git.folders["marcus/a"] = builder
+        review = FakeReview()
+        plan = plan_for(
+            _verify_task(
+                verification_commands=["touch"],
+                commit=HEAD,
+                branch="marcus/a",
+                checked_card=ASKED_FOR,
+            )
+        )
+
+        def writes_a_package(command: str, cwd: Path, timeout: float) -> CheckResult:
+            (cwd / "package.json").write_text("{}")
+            return CheckResult(command, 0, 0.1, "")
+
+        check_work(tmp_path, plan, git=git, run=writes_a_package, reviewing=review)
+
+        assert (review.packages, (builder / "node_modules" / "jest").exists()) == (
+            [True],
+            True,
+        )
+
+    def test_installed_packages_are_left_alone(self, tmp_path: Path) -> None:
+        """A command may have installed them, and those are the right ones."""
+        for folder in ("where/node_modules/own", "builder/node_modules/jest"):
+            (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / "where" / "package.json").write_text("{}")
+
+        verifier.lend_packages(tmp_path / "where", tmp_path / "builder")
+
+        assert not (tmp_path / "where" / "node_modules").is_symlink()
+
+
+class TestTheModelNeverEndsACard:
+    """At the redo limit a model's word alone lets the work through (marcus#975)."""
+
+    LIMIT = {
+        "request_task_redo": {"success": False, "error": "max_redo_count_exceeded"},
+        "request_task_decline": {"success": True, "status": "declined"},
+    }
+
+    def _verify(
+        self, tmp_path: Path, review: Review, lander: FakeLander
+    ) -> Tuple[Any, FakeAgent]:
+        """Verify one card that the review rejects and the kernel will not redo."""
+        agent = FakeAgent([ASSIGNED], replies=self.LIMIT)
+
+        def check(repo: Path, plan: Plan) -> Verdict:
+            passed = _passing(repo, plan)
+            return replace(
+                passed, passed=False, reasons=("It does not split",), review=review
+            )
+
+        return Verifier(agent, tmp_path, check, lander).verify_one(), agent
+
+    def test_the_work_lands_and_the_card_closes(self, tmp_path: Path) -> None:
+        """Its commands passed; only the model objected."""
+        lander = FakeLander()
+
+        outcome, agent = self._verify(tmp_path, OBJECTED, lander)
+
+        assert (
+            outcome.status,
+            lander.landed,
+            "request_task_decline" in _tools(agent),
+        ) == (
+            "passed",
+            [("x", BASE, HEAD)],
+            False,
+        )
+
+    def test_the_evidence_keeps_the_fault_and_says_why(self, tmp_path: Path) -> None:
+        """A reader sees that the model was overruled, and over what."""
+        _, agent = self._verify(tmp_path, OBJECTED, FakeLander())
+
+        evidence = agent.reports[-1]["evidence"]
+        assert (
+            evidence["verdict"],
+            len(evidence["review"]["faults"]),
+            "most times allowed" in evidence["review"]["why"],
+        ) == ("passed", 1, True)
+
+    def test_failing_tests_still_end_it(self, tmp_path: Path) -> None:
+        """The card's own tests are no opinion."""
+        failed = Review("tests_failed", "failed", (FAULT,), sends_back=True)
+        lander = FakeLander()
+
+        outcome, _ = self._verify(tmp_path, failed, lander)
+
+        assert (outcome.status, lander.landed) == ("declined", [])
+
+
+class TestWhatTheReviewCost:
+    """The board's ledger hears of it, against the check card."""
+
+    COST = [{"seq": "s/m", "model": "m"}]
+
+    def _verify(self, tmp_path: Path, replies: Dict[str, Any]) -> Tuple[Any, FakeAgent]:
+        """Verify one card whose review cost something."""
+        agent = FakeAgent(
+            [ASSIGNED], replies={"request_task_redo": REDO_RESETS_Y, **replies}
+        )
+        outcome = Verifier(
+            agent,
+            tmp_path,
+            check=_passing,
+            lander=FakeLander(),
+            take_costs=lambda: list(self.COST),
+        ).verify_one()
+        return outcome, agent
+
+    def test_it_is_reported_while_the_card_is_held(self, tmp_path: Path) -> None:
+        """The board charges a card only for the agent that holds it."""
+        _, agent = self._verify(tmp_path, {})
+
+        assert agent.calls[0] == (
+            "report_cost",
+            {"agent_id": "verifier", "task_id": "y", "cost": self.COST},
+        )
+
+    def test_a_refused_report_does_not_lose_the_verdict(self, tmp_path: Path) -> None:
+        """The work was checked, whatever the ledger says."""
+        outcome, _ = self._verify(tmp_path, {"report_cost": {"success": False}})
+
+        assert outcome.status == "passed"
+
+    def test_nothing_spent_is_nothing_reported(self, tmp_path: Path) -> None:
+        """Without a review there is no call."""
+        agent = FakeAgent([ASSIGNED])
+
+        Verifier(agent, tmp_path, check=_passing, lander=FakeLander()).verify_one()
+
+        assert "report_cost" not in _tools(agent)
+
+
+@pytest.mark.parametrize(
+    ("review", "said"),
+    [
+        (OVERRULED, "found 1 faults"),
+        (Review("clear", "passed"), "found no fault"),
+        (Review("not_done", "none", why="not signed in"), "Nobody reviewed"),
+    ],
+)
+def test_the_close_says_what_the_review_came_to(
+    tmp_path: Path, review: Review, said: str
+) -> None:
+    """In words, for whoever reads the board."""
+    agent = FakeAgent([ASSIGNED])
+
+    def check(repo: Path, plan: Plan) -> Verdict:
+        return replace(_passing(repo, plan), review=review)
+
+    Verifier(agent, tmp_path, check=check, lander=FakeLander()).verify_one()
+
+    assert said in agent.reports[-1]["message"]
+
+
+@pytest.mark.parametrize("asked", [[], ["--review", "--review-model", "m"]])
+def test_a_review_has_to_be_asked_for(tmp_path: Path, asked: List[str]) -> None:
+    """It spends somebody's subscription, so it is off unless switched on."""
+    with (
+        patch("marcus_software.kernel.open_agent", return_value=FakeAgent([])),
+        patch.object(verifier, "ClaudeCode") as claude,
+        patch.object(verifier.Verifier, "run", return_value=[]),
+    ):
+        verifier.main(
+            ["--url", "u", "--project-id", "p", "--repo", str(tmp_path), *asked]
+        )
+
+    assert [call.kwargs for call in claude.call_args_list] == (
+        [{"model": "m"}] if asked else []
+    )

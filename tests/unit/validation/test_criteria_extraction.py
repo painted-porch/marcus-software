@@ -9,11 +9,14 @@ Validates:
 6. a card with both lists is reviewed against both (#1167)
 """
 
+import re
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from marcus_software.validation.validation_models import WorkEvidence
 from marcus_software.validation.work_analyzer import WorkAnalyzer
 
 pytestmark = pytest.mark.unit
@@ -179,8 +182,6 @@ class TestValidateWithAIEmptyCriteria:
         self, analyzer: WorkAnalyzer
     ) -> None:
         """When criteria is empty, _validate_with_ai returns pass JSON immediately."""
-        from marcus_software.validation.validation_models import WorkEvidence
-
         task = _make_task(completion_criteria=None, acceptance_criteria=[])
         evidence = WorkEvidence(
             source_files=[],
@@ -204,8 +205,6 @@ class TestValidateWithAIEmptyCriteria:
 
     def test_with_criteria_calls_llm(self, analyzer: WorkAnalyzer) -> None:
         """Non-empty criteria → LLM is called (normal path)."""
-        from marcus_software.validation.validation_models import WorkEvidence
-
         task = _make_task(acceptance_criteria=["Feature X must work"])
         evidence = WorkEvidence(
             source_files=[],
@@ -229,8 +228,6 @@ class TestTheReviewerSeesTheWholeCard:
         self, tests: list[str], outcomes: list[str], answers: list[str] | None = None
     ) -> tuple[list[str], list[str]]:
         """Return the prompts the model gets, and its answers."""
-        from marcus_software.validation.validation_models import WorkEvidence
-
         reviewer = Mock()
         reviewer.ask.side_effect = answers or ["VALIDATION RESULT: PASS"] * 50
 
@@ -267,7 +264,8 @@ class TestTheReviewerSeesTheWholeCard:
             [n for n, w in enumerate(wanted, 1) if f"\n{n}. {w}" in prompt]
             for prompt in prompts
         ]
-        assert asked == [
+        # They are asked at the same time, so in no order.
+        assert sorted(asked) == [
             list(range(1, 11)),
             list(range(11, 21)),
             list(range(21, 31)),
@@ -293,3 +291,22 @@ class TestTheReviewerSeesTheWholeCard:
             False,
             ["CRITERION 2: b"],
         )
+
+    def test_the_parts_are_asked_at_the_same_time(self) -> None:
+        """One after another, 31 criteria took up to six minutes."""
+        together = threading.Barrier(4, timeout=5)
+        reviewer = Mock()
+
+        def answer(prompt: str) -> str:
+            together.wait()
+            first = re.findall(r"^(\d+)\. outcome", prompt, re.M)[0]
+            return f"part {first}"
+
+        reviewer.ask.side_effect = answer
+
+        answers = WorkAnalyzer(reviewer)._validate_with_ai(
+            _make_task(acceptance_criteria=[f"outcome {n}" for n in range(31)]),
+            WorkEvidence(source_files=[], project_root="/x"),
+        )
+
+        assert answers == ["part 1", "part 11", "part 21", "part 31"]
