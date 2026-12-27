@@ -1,11 +1,11 @@
-"""Unit tests for WorkAnalyzer._extract_criteria and empty-criteria auto-pass.
+"""Unit tests for criteria_of.
 
 Validates:
 1. dict-form completion_criteria extracts the list, not the keys
 2. list-form acceptance_criteria returned as-is
 3. nested dict with 'criteria' key extracted correctly
-4. empty / None criteria → empty list (triggers auto-pass)
-5. _validate_with_ai returns auto-pass JSON when criteria is empty
+4. empty, blank or None criteria → empty list
+5. without criteria the model is asked about the description (#16)
 6. a card with both lists is reviewed against both (#1167)
 """
 
@@ -17,7 +17,7 @@ from unittest.mock import Mock
 import pytest
 
 from marcus_software.validation.validation_models import WorkEvidence
-from marcus_software.validation.work_analyzer import WorkAnalyzer
+from marcus_software.validation.work_analyzer import WorkAnalyzer, criteria_of
 
 pytestmark = pytest.mark.unit
 
@@ -38,7 +38,7 @@ def _make_task(
 
 
 class TestExtractCriteria:
-    """Tests for WorkAnalyzer._extract_criteria()."""
+    """Tests for criteria_of."""
 
     @pytest.fixture
     def analyzer(self) -> WorkAnalyzer:
@@ -53,16 +53,16 @@ class TestExtractCriteria:
                 "type": "contract_first",
             }
         )
-        result = analyzer._extract_criteria(task)
+        result = criteria_of(task)
         assert result == [
             "Feature A implemented",
             "Feature B implemented",
-        ], "_extract_criteria must return list values, not dict keys"
+        ], "criteria_of must return list values, not dict keys"
 
     def test_dict_with_items_key_extracts_list(self, analyzer: WorkAnalyzer) -> None:
         """Dict with 'items' key also supported."""
         task = _make_task(completion_criteria={"items": ["Criterion 1", "Criterion 2"]})
-        result = analyzer._extract_criteria(task)
+        result = criteria_of(task)
         assert result == ["Criterion 1", "Criterion 2"]
 
     def test_dict_without_known_key_extracts_first_list_value(
@@ -72,7 +72,7 @@ class TestExtractCriteria:
         task = _make_task(
             completion_criteria={"custom_key": ["A", "B"], "string_key": "ignored"}
         )
-        result = analyzer._extract_criteria(task)
+        result = criteria_of(task)
         assert result == ["A", "B"]
 
     def test_list_completion_criteria_returned_as_is(
@@ -80,7 +80,7 @@ class TestExtractCriteria:
     ) -> None:
         """List-form completion_criteria (unusual but valid) returned directly."""
         task = _make_task(completion_criteria=["Criterion X", "Criterion Y"])
-        result = analyzer._extract_criteria(task)
+        result = criteria_of(task)
         assert result == ["Criterion X", "Criterion Y"]
 
     def test_none_completion_criteria_falls_back_to_acceptance_criteria(
@@ -91,7 +91,7 @@ class TestExtractCriteria:
             completion_criteria=None,
             acceptance_criteria=["AC 1", "AC 2"],
         )
-        result = analyzer._extract_criteria(task)
+        result = criteria_of(task)
         assert result == ["AC 1", "AC 2"]
 
     def test_empty_dict_falls_back_to_acceptance_criteria(
@@ -102,7 +102,7 @@ class TestExtractCriteria:
             completion_criteria={},
             acceptance_criteria=["AC fallback"],
         )
-        result = analyzer._extract_criteria(task)
+        result = criteria_of(task)
         assert result == ["AC fallback"]
 
     @pytest.mark.parametrize(
@@ -117,7 +117,7 @@ class TestExtractCriteria:
             acceptance_criteria=["SUCCESS: the snake turns when a key is pressed"],
         )
 
-        assert analyzer._extract_criteria(task) == [
+        assert criteria_of(task) == [
             "unit test A",
             "SUCCESS: the snake turns when a key is pressed",
         ]
@@ -131,7 +131,7 @@ class TestExtractCriteria:
             acceptance_criteria=["Saves the file", "Prints 3"],
         )
 
-        assert analyzer._extract_criteria(task) == [
+        assert criteria_of(task) == [
             "Saves the file",
             "Has a test",
             "Prints 3",
@@ -144,19 +144,19 @@ class TestExtractCriteria:
         wanted = ["Accept the key `a`", "Accept the key `A`"]
         task = _make_task(completion_criteria=None, acceptance_criteria=wanted)
 
-        assert analyzer._extract_criteria(task) == wanted
+        assert criteria_of(task) == wanted
 
     def test_none_both_returns_empty_list(self, analyzer: WorkAnalyzer) -> None:
         """No criteria anywhere → empty list."""
         task = _make_task(completion_criteria=None, acceptance_criteria=[])
-        result = analyzer._extract_criteria(task)
+        result = criteria_of(task)
         assert result == []
 
     def test_iterating_dict_keys_was_the_bug(self, analyzer: WorkAnalyzer) -> None:
         """Regression: old code did enumerate(criteria) where criteria was a dict.
 
         That gives dict KEYS ('criteria', 'type'), not the criterion strings.
-        The fixed _extract_criteria must NOT return the keys.
+        The fixed criteria_of must NOT return the keys.
         """
         task = _make_task(
             completion_criteria={
@@ -164,7 +164,7 @@ class TestExtractCriteria:
                 "type": "contract_first",
             }
         )
-        result = analyzer._extract_criteria(task)
+        result = criteria_of(task)
         assert "criteria" not in result, "Must not return dict keys"
         assert "type" not in result, "Must not return dict keys"
         assert "Real criterion" in result

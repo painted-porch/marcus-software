@@ -35,7 +35,7 @@ from marcus_software.validation.validation_models import (
     ValidationIssue,
     ValidationResult,
 )
-from marcus_software.validation.work_analyzer import Checkout, WorkAnalyzer
+from marcus_software.validation.work_analyzer import Checkout, WorkAnalyzer, criteria_of
 
 logger = logging.getLogger(__name__)
 
@@ -183,7 +183,7 @@ class CodeReview:
             faults = tuple(found.objections)
             why = "the card's own tests pass, and they decide" if faults else ""
             return Review("objected" if faults else "clear", tests, faults, why=why)
-        if not (task.completion_criteria or task.acceptance_criteria):
+        if not criteria_of(task):
             overruled = "the card lists no criteria, only a description"
         else:
             overruled = self._heard_enough(card_id, found)

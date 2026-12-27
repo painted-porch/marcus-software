@@ -166,6 +166,55 @@ class Checkout:
     requires_source_tree: bool = True
 
 
+def criteria_of(task: Any) -> List[str]:
+    """Return everything a card asks for, as one flat list.
+
+    A card can carry two lists: the tests to write
+    (``completion_criteria``) and what must be true when it works
+    (``acceptance_criteria``, where the decomposer also writes the signs
+    of success a user sees and the ways the feature tends to break).
+    The review reads both (#1167); it used to stop at the first.
+
+    Parameters
+    ----------
+    task : Any
+        Task object. ``completion_criteria`` is a list of strings, or on
+        older boards a JSON dict holding one; ``acceptance_criteria`` is
+        ``List[str]``.
+
+    Returns
+    -------
+    List[str]
+        The tests, then the rest, each criterion once; empty if none.
+
+    Notes
+    -----
+    The dict's shape varies by decomposer strategy.  Iterating it
+    directly yields keys, not criteria.  We look for list values inside
+    the dict instead.
+    """
+    found: List[Any] = []
+    cc = getattr(task, "completion_criteria", None)
+    if isinstance(cc, dict):
+        # Look for a list value — common keys first, then any.
+        named = [
+            cc.get(key)
+            for key in ("criteria", "items", "acceptance_criteria", "checklist")
+        ]
+        found += next(
+            (v for v in [*named, *cc.values()] if isinstance(v, list) and v), []
+        )
+    elif isinstance(cc, list):
+        found += cc
+
+    ac = getattr(task, "acceptance_criteria", None)
+    if isinstance(ac, list):
+        found += ac
+
+    # Only exact repeats go: a letter's case can be the whole requirement.
+    return list(dict.fromkeys(str(c) for c in found if str(c).strip()))
+
+
 def _is_open(quote: List[str]) -> bool:
     """
     Say whether a quote's code goes on after these lines.
@@ -975,7 +1024,7 @@ class WorkAnalyzer:
         # model makes of it never sends work back (marcus_software.review).
         # With neither, the model has nothing to check and would invent it
         # (98% false alarms, health report of 2026-04-26).
-        criteria = self._extract_criteria(task)
+        criteria = criteria_of(task)
         if not criteria and (task.description or "").strip():
             criteria = [BY_DESCRIPTION]
         if not criteria:
@@ -1021,54 +1070,6 @@ Focus on FUNCTIONALITY, not understanding. Code must WORK, not just exist.
         with ThreadPoolExecutor(max_workers=QUESTIONS_AT_ONCE) as pool:
             return list(pool.map(self._reviewer.ask, questions))
 
-    def _extract_criteria(self, task: Any) -> List[str]:
-        """Return everything a card asks for, as one flat list.
-
-        A card can carry two lists: the tests to write
-        (``completion_criteria``) and what must be true when it works
-        (``acceptance_criteria``, where the decomposer also writes the signs
-        of success a user sees and the ways the feature tends to break).
-        The review reads both (#1167); it used to stop at the first.
-
-        Parameters
-        ----------
-        task : Any
-            Task object. ``completion_criteria`` is a list of strings, or on
-            older boards a JSON dict holding one; ``acceptance_criteria`` is
-            ``List[str]``.
-
-        Returns
-        -------
-        List[str]
-            The tests, then the rest, each criterion once; empty if none.
-
-        Notes
-        -----
-        The dict's shape varies by decomposer strategy.  Iterating it
-        directly yields keys, not criteria.  We look for list values inside
-        the dict instead.
-        """
-        found: List[Any] = []
-        cc = getattr(task, "completion_criteria", None)
-        if isinstance(cc, dict):
-            # Look for a list value — common keys first, then any.
-            named = [
-                cc.get(key)
-                for key in ("criteria", "items", "acceptance_criteria", "checklist")
-            ]
-            found += next(
-                (v for v in [*named, *cc.values()] if isinstance(v, list) and v), []
-            )
-        elif isinstance(cc, list):
-            found += cc
-
-        ac = getattr(task, "acceptance_criteria", None)
-        if isinstance(ac, list):
-            found += ac
-
-        # Only exact repeats go: a letter's case can be the whole requirement.
-        return list(dict.fromkeys(str(criterion) for criterion in found))
-
     def _build_validation_prompt(
         self,
         task: Any,
@@ -1103,7 +1104,7 @@ Focus on FUNCTIONALITY, not understanding. Code must WORK, not just exist.
 
         # Everything the card asks for: its tests and its outcomes.
         if criteria is None:
-            criteria = self._extract_criteria(task)
+            criteria = criteria_of(task)
         if not criteria:
             # No actionable criteria — the LLM has nothing specific to
             # check and will hallucinate issues. Skip AI validation by

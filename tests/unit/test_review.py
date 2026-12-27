@@ -122,9 +122,12 @@ class TestWhoDecides:
 
         assert review is not None and review.result == "clear"
 
-    def test_with_a_description_alone_an_objection_is_only_kept(self) -> None:
+    @pytest.mark.parametrize("empty", [None, [], [" "], {"criteria": [], "type": "x"}])
+    def test_with_a_description_alone_an_objection_is_only_kept(
+        self, empty: Any
+    ) -> None:
         """What the model reads out of a sentence is no ground to refuse work."""
-        card = {**CARD, "completion_criteria": None, "acceptance_criteria": []}
+        card = {**CARD, "completion_criteria": empty, "acceptance_criteria": []}
 
         [review] = review_all(found(fault()), card=card)
 
