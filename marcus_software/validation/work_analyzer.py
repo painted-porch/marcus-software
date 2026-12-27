@@ -1,0 +1,1857 @@
+"""
+The review of a builder's code: run its tests, and ask a model.
+
+A builder says a card is done. This runs the tests that go with the files it
+changed, and asks a model whether the code does what the card asks for. The
+tests decide; the model's word counts only where no test ran.
+
+It is the kernel's ``src/ai/validation/work_analyzer.py`` at ``5bedbaf3``
+(painted-porch/marcus#974). How it judges is unchanged. What it was given
+through the kernel's own objects, its caller now passes in:
+
+- **the model** is anything with ``ask(prompt)``;
+  :class:`marcus_software.validation.claude_code.ClaudeCode` is the real one;
+- **the code** is a :class:`Checkout`: the folder the verifier checked the
+  builder's commit out in, and the commit the card's work starts from. The
+  kernel looked for an agent's folder and guessed;
+- whether the card's type has source files at all is a field of the checkout,
+  read from the project's declaration by whoever knows it.
+
+Two things the kernel's reviewer had room for are left out: the decisions and
+the documents the builder logged. A reviewer judges the work, not its author's
+account of it (painted-porch/marcus#1162). The kernel's never saw the decisions
+either: it read a field that ``get_task_context`` does not have.
+
+The tests run through :func:`marcus_software.commands.run_command`, so a run
+that takes too long is stopped with every process it started; the kernel left
+it running. The end of what the tests print is read for the reason of a failure,
+where their summary is; the kernel read the beginning. And a test the builder
+wrote is run whatever it is called, where the kernel looked only for tests named
+after a source file.
+
+Only Python and JavaScript tests are run here. The kernel had a branch for Maven
+that nothing could reach, since it never found a Java test, and a first Maven run
+takes longer than a review waits. For other languages the model decides, and the
+commands on the check card are where the project's own test run belongs.
+"""
+
+import json
+import logging
+import os
+import re
+import shlex
+import subprocess  # nosec B404 - git, and the project's own tests
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple
+
+from marcus_software.commands import CheckResult, run_command
+from marcus_software.validation.validation_models import (
+    SourceFile,
+    ValidationIssue,
+    ValidationResult,
+    ValidationSeverity,
+    WorkEvidence,
+)
+
+logger = logging.getLogger(__name__)
+
+#: Criteria put to the reviewer in one request. A card can carry 38; asked
+#: about 31 at once, a model passed faults it caught when asked about 9 (#1167).
+CRITERIA_PER_REVIEW = 10
+#: Seconds the tests of one card may take.
+TEST_TIMEOUT = 30.0
+#: Characters of what they print that are read for the reason they failed.
+TEST_OUTPUT = 20_000
+
+#: The overall result, wherever it stands in the answer; the last one counts.
+_RESULT_LINE = re.compile(r"VALIDATION RESULT:\W*(PASS|FAIL)", re.IGNORECASE)
+#: A line that starts another criterion, so it ends the fault before it.
+_NEXT_CRITERION = re.compile(r"[#*\s]*(✅|criterion \d+\b|validation result)", re.I)
+#: A line of a quote that holds no code: a fence, or something left out.
+_NO_CODE = re.compile(r"`{3}\w*|\W*(\.\.\.|…)\W*")
+#: A file of tests, by the names pytest and the JavaScript runners go by.
+_TEST_FILE = re.compile(
+    r"(^|/)(test_[^/]*|[^/]*_test)\.py$|\.(test|spec)\.[jt]sx?$"
+    r"|(^|/)__tests__/.*\.[jt]sx?$"
+)
+#: What makes the name of a test out of the name of what it tests.
+_TEST_NAME = re.compile(r"^test_|_test$|\.(test|spec)$")
+#: Folders that say "tests here" and nothing about the source.
+_TEST_FOLDERS = frozenset(
+    {"tests", "test", "__tests__", "spec", "unit", "implementation"}
+)
+#: The line number the prompt prints before each line of a file.
+_LINE_NUMBER = re.compile(r"^\s*\d+:\s")
+
+
+def _goes_with(test: Path, source: Path) -> bool:
+    """Say whether a test is about a source file, by their names and places.
+
+    Parameters
+    ----------
+    test : Path
+        A test, by its path in the project.
+    source : Path
+        A changed file, by its path in the project.
+
+    Returns
+    -------
+    bool
+        True for the test itself, and for ``tests/models/test_user.py`` with
+        ``app/models/user.py``; not for ``tests/views/test_user.py``.
+    """
+    if test == source:
+        return True
+    if (test.suffix == ".py") != (source.suffix == ".py"):
+        return False
+    if _TEST_NAME.sub("", test.stem) != source.stem:
+        return False
+    place = [part for part in test.parent.parts if part not in _TEST_FOLDERS]
+    home = [part for part in source.parent.parts if part not in _TEST_FOLDERS]
+    return home[len(home) - len(place) :] == place
+
+
+class Reviewer(Protocol):
+    """A model that reads a question and answers it."""
+
+    def ask(self, prompt: str) -> str:
+        """Return the model's answer, or raise when it gives none."""
+
+
+@dataclass(frozen=True)
+class Checkout:
+    """The code under review, checked out at the builder's commit.
+
+    Attributes
+    ----------
+    root : Path
+        The folder it is in.
+    baseline : Optional[str]
+        The commit the card's work starts from, when it is known.
+    requires_source_tree : bool
+        False when the project declares that this type of card makes no source
+        files (``requires_source_tree`` in the kernel contract, section 5).
+    """
+
+    root: Path
+    baseline: Optional[str] = None
+    requires_source_tree: bool = True
+
+
+class WorkAnalyzer:
+    """The review of one card's code.
+
+    Validates implementation tasks by:
+    - Discovering source files from project_root
+    - Reading complete file contents
+    - Analyzing code against acceptance criteria using AI
+    - Detecting empty files and placeholder code
+
+    Parameters
+    ----------
+    reviewer : Reviewer
+        The model that reads the code.
+    config : dict[str, Any] | None, optional
+        Overrides. ``source_extensions``, a set of str, says which files are
+        read.
+    run : Callable[[str, Path, float, int], CheckResult]
+        How the tests are run; tests of this class pass a stand-in.
+    """
+
+    # Default source file extensions to include in validation
+    DEFAULT_SOURCE_EXTENSIONS = {
+        ".py",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".java",
+        ".go",
+        ".rs",
+        ".c",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".kt",
+        ".html",
+        ".css",
+        ".scss",
+        ".less",
+    }
+
+    # Directories to exclude from source file discovery
+    EXCLUDE_DIRS = {
+        "docs",  # Design artifacts (not implementation)
+        "node_modules",  # Dependencies
+        ".git",  # Version control
+        "__pycache__",  # Python cache
+        "venv",
+        ".venv",  # Python virtual environments
+        "build",
+        "dist",  # Build artifacts
+        ".pytest_cache",  # Test cache
+        "coverage",  # Coverage reports
+        ".next",  # Next.js build
+        ".nuxt",  # Nuxt.js build
+        "target",  # Rust/Java build
+        "bin",
+        "obj",  # C#/.NET build
+    }
+
+    # Placeholder patterns indicating incomplete implementation
+    PLACEHOLDER_PATTERNS = {
+        "TODO",
+        "FIXME",
+        "HACK",
+        "XXX",
+        "NotImplementedError",
+        "pass  # TODO",
+        "throw new Error('Not implemented')",
+        "unimplemented!()",  # Rust
+    }
+
+    def __init__(
+        self,
+        reviewer: Reviewer,
+        config: dict[str, Any] | None = None,
+        run: Callable[[str, Path, float, int], CheckResult] = run_command,
+    ) -> None:
+        self._reviewer = reviewer
+        self._run = run
+
+        # Allow configuration of source extensions
+        config = config or {}
+        self.SOURCE_EXTENSIONS = set(
+            config.get("source_extensions", self.DEFAULT_SOURCE_EXTENSIONS)
+        )
+
+    def gather_evidence(self, task: Any, checkout: Checkout) -> WorkEvidence:
+        """Read the code the card's builder wrote.
+
+        Parameters
+        ----------
+        task : Any
+            The card.
+        checkout : Checkout
+            The code.
+
+        Returns
+        -------
+        WorkEvidence
+            The files the builder changed, and the names of all the others.
+        """
+        project_root = str(checkout.root)
+        # Only what this card changed. Everything on main as well was a token
+        # explosion once several agents' work was merged (issue #696).
+        allowed_files = self._get_git_delta_files(project_root, checkout.baseline)
+
+        # Read the source files — scoped to delta or full scan as fallback
+        source_files = self._discover_source_files(
+            project_root, allowed_files=allowed_files
+        )
+        logger.info(
+            f"Discovered {len(source_files)} source files "
+            f"({sum(f.size_bytes for f in source_files)} total bytes)"
+        )
+
+        # The full file manifest (names only, no content reads).
+        #    Injected into the prompt so the LLM knows which files exist
+        #    even when their extension is excluded from SOURCE_EXTENSIONS
+        #    (e.g. pyproject.toml, Makefile). Prevents false "file missing"
+        #    reports when the delta scan limits content to .py/.js files.
+        file_manifest = self._collect_file_manifest(project_root)
+        logger.info(f"File manifest: {len(file_manifest)} files in project")
+
+        return WorkEvidence(
+            source_files=source_files,
+            project_root=project_root,
+            file_manifest=file_manifest,
+            collection_time=datetime.utcnow(),
+        )
+
+    def validate_implementation_task(
+        self, task: Any, checkout: Checkout
+    ) -> ValidationResult:
+        """Review one card's code.
+
+        Parameters
+        ----------
+        task : Any
+            The card, with ``id``, ``name``, ``description``,
+            ``completion_criteria`` and ``acceptance_criteria``.
+        checkout : Checkout
+            Its code.
+
+        Returns
+        -------
+        ValidationResult
+            Whether it passed, and the faults when it did not.
+
+        Raises
+        ------
+        Exception
+            Whatever the reviewer raises when it gives no answer. A review
+            that did not happen is neither a pass nor a failure, so what to
+            do then is the caller's decision.
+        """
+        start_time = time.time()
+        logger.info(f"Starting validation for task {task.id} ({task.name})")
+
+        evidence = self.gather_evidence(task, checkout)
+
+        # Check if no source files discovered (immediate failure) --
+        # unless the project's own ADR-0013 K2 registration declares
+        # this task type as not requiring a source tree at all
+        # (K3, issue #798): a board-only project (Minecraft, an ops
+        # runbook) has no source files by design, which is a different
+        # situation from an agent that wrote nothing. The vocabulary
+        # that used to decide "is this implementation" (should_validate_task's
+        # label set) never had a way to say "and this project has no
+        # code," so a declared project was the only fix that did not
+        # repeat that mistake one layer down. Validated-elsewhere
+        # evidence (artifacts, decisions, an extension's own in-world
+        # check) is not this gate's concern; it passes without
+        # attempting the code-centric pipeline below, which assumes
+        # files to review.
+        if not evidence.has_source_files():
+            if not checkout.requires_source_tree:
+                logger.info(
+                    f"Task {task.id} ({getattr(task, 'task_type', None)!r}) is "
+                    "registered as not requiring a source tree (ADR-0013 K3, "
+                    "issue #798); skipping the source-file gate."
+                )
+                return ValidationResult(
+                    passed=True,
+                    issues=[],
+                    ai_reasoning=(
+                        "No source tree required for this registered task "
+                        "type (ADR-0013 K3); not a code-producing task."
+                    ),
+                    validation_time=datetime.utcnow(),
+                )
+            logger.warning(
+                f"No source files found for task {task.id} in {evidence.project_root}"
+            )
+            return ValidationResult(
+                passed=False,
+                issues=[
+                    ValidationIssue(
+                        severity=ValidationSeverity.CRITICAL,
+                        issue="No source files discovered in project directory",
+                        evidence=f"Scanned {evidence.project_root} but found no implementation files",  # noqa: E501
+                        remediation="Create source code files to implement the task requirements",  # noqa: E501
+                        criterion="Implementation exists",
+                    )
+                ],
+                ai_reasoning="Cannot validate - no source code found",
+                validation_time=datetime.utcnow(),
+            )
+
+        # Run runtime tests and LLM review INDEPENDENTLY. Previously
+        # the LLM source review gated the runtime tests — if the LLM
+        # hallucinated a violation, tests never ran and correct
+        # implementations were blocked. New semantics (Kaia review,
+        # experiment 67 post-mortem):
+        #
+        #   Tests pass + LLM pass      → PASS
+        #   Tests pass + LLM fail      → PASS with advisory (LLM is
+        #                                 logged but non-blocking —
+        #                                 tests are authoritative on
+        #                                 behavior)
+        #   Tests fail + LLM pass      → FAIL (tests are ground truth)
+        #   Tests fail + LLM fail      → FAIL
+        #   No tests available + LLM   → LLM is authoritative (there
+        #                                 is no ground truth to defer
+        #                                 to)
+        #
+        # Runtime tests are ground truth for behavior. LLM review is
+        # structural evidence gathering that can catch missing files,
+        # TODO markers, and empty implementations — but it is not
+        # authoritative on functional correctness.
+        logger.debug(f"Running runtime tests for task {task.id}")
+        runtime_result = self._validate_runtime(task, evidence)
+
+        logger.debug(f"Calling AI validator for task {task.id}")
+        llm_result = self._read_answers(self._validate_with_ai(task, evidence))
+
+        # If LLM says "fail" but provides zero issues, treat as pass
+        # (the LLM couldn't articulate what's wrong, so nothing is wrong)
+        if not llm_result.passed and len(llm_result.issues) == 0:
+            logger.info(
+                f"LLM returned fail with 0 issues for task {task.id} "
+                f"- treating as pass (no actionable issues found)"
+            )
+            llm_result = ValidationResult(
+                passed=True,
+                issues=[],
+                ai_reasoning=(
+                    f"Auto-passed: LLM indicated failure but provided "
+                    f"no specific issues. Original: {llm_result.ai_reasoning}"
+                ),
+                validation_time=datetime.utcnow(),
+            )
+
+        # Verify LLM citations against actual file content.
+        # Hallucinated file:line references get dropped, which may
+        # flip a FAIL to PASS when all issues were confabulated.
+        llm_result = self._verify_citations(llm_result, evidence, task.id)
+
+        # Determine whether runtime tests are the ground-truth
+        # signal. Codex P1 on PR #337: the previous implementation
+        # inferred this from test-file existence via
+        # _discover_task_tests, which gave a false positive when
+        # test files existed but no runner was detected (skip
+        # returning passed=True with nothing actually executed). We
+        # now trust the executed flag set by _validate_runtime,
+        # which is True only when a runner was invoked and finished
+        # (pass, fail, timeout, or subprocess error — all real
+        # execution events).
+        runtime_tests_ran = runtime_result.executed
+
+        # Apply merge semantics.
+        if runtime_tests_ran:
+            if runtime_result.passed:
+                # Tests are authoritative and passed. LLM review
+                # becomes advisory: log any issues but do NOT block.
+                if not llm_result.passed:
+                    logger.warning(
+                        f"Tests PASSED but LLM flagged "
+                        f"{len(llm_result.issues)} issue(s) for task "
+                        f"{task.id} — treating as advisory since "
+                        f"tests are the behavioral ground truth. "
+                        f"Advisory issues: "
+                        f"{[i.issue[:80] for i in llm_result.issues]}"
+                    )
+                result = ValidationResult(
+                    passed=True,
+                    issues=[],
+                    ai_reasoning=(
+                        f"Runtime tests passed (authoritative). "
+                        f"LLM review: {llm_result.ai_reasoning[:200]}"
+                    ),
+                    validation_time=datetime.utcnow(),
+                )
+            else:
+                # Tests failed → FAIL regardless of LLM opinion.
+                # Merge LLM's issues (structural) with test failures
+                # (behavioral) for complete remediation context.
+                result = ValidationResult(
+                    passed=False,
+                    issues=runtime_result.issues + llm_result.issues,
+                    ai_reasoning=(
+                        f"Runtime tests FAILED: "
+                        f"{runtime_result.ai_reasoning[-300:]}"
+                    ),
+                    validation_time=datetime.utcnow(),
+                )
+        else:
+            # No task-scoped runtime tests available. LLM review is
+            # the only signal we have, so it becomes authoritative.
+            if not llm_result.passed:
+                logger.warning(
+                    f"No runtime tests for task {task.id} — LLM "
+                    f"review is authoritative and reported "
+                    f"{len(llm_result.issues)} issue(s)"
+                )
+            result = llm_result
+
+        duration_ms = int((time.time() - start_time) * 1000)
+        if result.passed:
+            logger.info(
+                f"Validation PASSED for task {task.id} ({task.name}) "
+                f"in {duration_ms}ms"
+            )
+        else:
+            logger.warning(
+                f"Validation FAILED for task {task.id} ({task.name}) "
+                f"- {len(result.issues)} issue(s) found in {duration_ms}ms"
+            )
+
+        return result
+
+    def _get_git_delta_files(
+        self, project_root: str, baseline: Optional[str]
+    ) -> list[str] | None:
+        """Return the paths of the files the card's builder changed.
+
+        That is what the commit changed since it last held ``main``: a file the
+        builder only took in from ``main`` is another card's. Work that is on
+        ``main`` already has no such difference, and is measured from the
+        baseline.
+
+        Parameters
+        ----------
+        project_root : str
+            The checkout, at the builder's commit.
+        baseline : Optional[str]
+            The commit the card's work starts from, when it is known.
+
+        Returns
+        -------
+        list[str] | None
+            The paths, from the top of the project. An empty list means that
+            the builder changed no file, which fails the review. None means
+            that it cannot be known (not a repository, no ``main``, work on
+            ``main`` with no baseline), and then every file is read.
+        """
+        landed = self._git(project_root, "merge-base", "--is-ancestor", "HEAD", "main")
+        if landed is None:
+            changes = "main...HEAD"
+        elif baseline:
+            changes = f"{baseline}..HEAD"
+        else:
+            logger.info("The work is on main and its start is not known: all is read")
+            return None
+        # -z: names as they are, not quoted and escaped.
+        listing = self._git(project_root, "diff", "--name-only", "-z", changes)
+        if listing is None:
+            return None
+        return [name for name in listing.split("\0") if name]
+
+    @staticmethod
+    def _git(project_root: str, *args: str) -> Optional[str]:
+        """Return what git prints, or None when it fails or cannot be run."""
+        try:
+            done = subprocess.run(  # nosec B603 B607 - fixed program, no shell
+                ["git", "-C", project_root, *args],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            logger.warning("git %s failed: %s", args[0], error)
+            return None
+        return done.stdout if done.returncode == 0 else None
+
+    def _collect_file_manifest(self, project_root: str) -> list[str]:
+        """Return relative paths of every file in project_root (names only).
+
+        This is the cheap half of the git-delta approach (issue #696): we
+        scan the full worktree for filenames — no content reads — and inject
+        the list into the validation prompt so the LLM knows which files
+        *exist* even when their extension is excluded from SOURCE_EXTENSIONS
+        (e.g. ``pyproject.toml``, ``Makefile``, ``.flake8``).
+
+        Parameters
+        ----------
+        project_root : str
+            Absolute path to the project directory to scan
+
+        Returns
+        -------
+        list[str]
+            Sorted relative file paths (POSIX separators)
+        """
+        manifest: list[str] = []
+        project_path = Path(project_root).resolve()
+
+        for root, dirs, files in os.walk(project_root):
+            dirs[:] = [d for d in dirs if d not in self.EXCLUDE_DIRS]
+            for file in files:
+                file_path = Path(root) / file
+                try:
+                    resolved = file_path.resolve()
+                    if not resolved.is_relative_to(project_path):
+                        continue
+                    manifest.append(str(resolved.relative_to(project_path)))
+                except (ValueError, OSError):
+                    continue
+
+        return sorted(manifest)
+
+    def _discover_source_files(
+        self, project_root: str, allowed_files: list[str] | None = None
+    ) -> list[SourceFile]:
+        """Discover source files by scanning project_root directory.
+
+        Parameters
+        ----------
+        project_root : str
+            Root directory to scan
+        allowed_files : list[str] | None
+            When provided, only load these relative paths (git-delta scoping).
+            When None, walk the entire project_root (legacy behaviour).
+
+        Returns
+        -------
+        list[SourceFile]
+            Discovered source files with content
+        """
+        source_files: list[SourceFile] = []
+        project_path = Path(project_root).resolve()
+
+        # Track total content size to prevent memory exhaustion
+        total_content_bytes = 0
+        MAX_TOTAL_CONTENT = 10_000_000  # 10MB total limit across all files
+
+        if allowed_files is not None:
+            # Git-delta mode: only load the specific files the agent changed
+            logger.debug(
+                f"Git-delta mode: loading {len(allowed_files)} files "
+                f"from {project_root}"
+            )
+            delta_pairs = []
+            for rel in allowed_files:
+                abs_p = project_path / rel
+                try:
+                    resolved = abs_p.resolve()
+                except (OSError, RuntimeError):
+                    logger.debug(f"Skipping unresolvable delta file: {rel}")
+                    continue
+                # Guard against a source-named symlink escaping the worktree
+                # (e.g. leak.py -> /etc/secret). Without this, validation would
+                # follow the link and send external file content to the LLM.
+                # Mirrors the resolve + containment check in
+                # _collect_file_manifest / the legacy full scan.
+                if not resolved.is_relative_to(project_path):
+                    logger.warning(
+                        "Skipping delta file outside project root "
+                        f"(possible symlink escape): {rel}"
+                    )
+                    continue
+                if resolved.exists():
+                    delta_pairs.append((resolved, resolved))
+                else:
+                    logger.debug(f"Skipping missing delta file: {rel}")
+
+            for file_path, resolved_path in delta_pairs:
+                if resolved_path.suffix not in self.SOURCE_EXTENSIONS:
+                    continue
+                try:
+                    stat = resolved_path.stat()
+                    size_bytes = stat.st_size
+                    modified_time = datetime.fromtimestamp(stat.st_mtime)
+
+                    if size_bytes == 0:
+                        content = ""
+                    elif total_content_bytes + size_bytes > MAX_TOTAL_CONTENT:
+                        logger.warning(
+                            f"Skipping {resolved_path} — total content limit "
+                            f"({MAX_TOTAL_CONTENT} bytes) would be exceeded"
+                        )
+                        continue
+                    elif size_bytes > 1_000_000:
+                        content = resolved_path.read_text(errors="ignore")[:100000]
+                        content += "\n\n[FILE TRUNCATED - Too large for validation]"
+                        total_content_bytes += len(content)
+                    else:
+                        content = resolved_path.read_text(errors="ignore")
+                        total_content_bytes += len(content)
+
+                    has_placeholders = any(
+                        pattern in content for pattern in self.PLACEHOLDER_PATTERNS
+                    )
+                    source_files.append(
+                        SourceFile(
+                            path=str(resolved_path),
+                            relative_path=str(resolved_path.relative_to(project_path)),
+                            size_bytes=size_bytes,
+                            content=content,
+                            has_placeholders=has_placeholders,
+                            extension=resolved_path.suffix,
+                            modified_time=modified_time,
+                        )
+                    )
+                except Exception as exc:
+                    logger.warning(f"Failed to read {resolved_path}: {exc}")
+                    continue
+
+            logger.info(
+                f"Loaded {len(source_files)} delta files, "
+                f"total {total_content_bytes:,} bytes"
+            )
+            return source_files
+
+        # Full-worktree mode (no delta could be computed)
+        logger.debug(
+            f"Full-scan mode: walking {project_root} "
+            f"(excluding {self.EXCLUDE_DIRS})"
+        )
+        for root, dirs, files in os.walk(project_root):
+            # Filter out excluded directories (in-place modification)
+            dirs[:] = [d for d in dirs if d not in self.EXCLUDE_DIRS]
+
+            for file in files:
+                file_path = Path(root) / file
+
+                # SECURITY: Resolve symlinks and validate path stays within project_root
+                try:
+                    resolved_path = file_path.resolve()
+                    if not resolved_path.is_relative_to(project_path):
+                        logger.warning(
+                            f"Skipping file outside project root: {file_path} "
+                            f"(resolves to {resolved_path})"
+                        )
+                        continue
+                except (ValueError, OSError) as e:
+                    logger.warning(f"Failed to resolve path {file_path}: {e}")
+                    continue
+
+                # Filter by extension
+                if resolved_path.suffix not in self.SOURCE_EXTENSIONS:
+                    continue
+
+                try:
+                    # Get file metadata
+                    stat = resolved_path.stat()
+                    size_bytes = stat.st_size
+                    modified_time = datetime.fromtimestamp(stat.st_mtime)
+
+                    # Read content with memory limit protection
+                    if size_bytes == 0:
+                        content = ""
+                    elif total_content_bytes + size_bytes > MAX_TOTAL_CONTENT:
+                        logger.warning(
+                            f"Skipping {resolved_path} - total content limit "
+                            f"({MAX_TOTAL_CONTENT} bytes) would be exceeded"
+                        )
+                        continue
+                    elif size_bytes > 1_000_000:  # 1MB per-file safety limit
+                        # File too large - read first 100KB and flag
+                        content = resolved_path.read_text(errors="ignore")[:100000]
+                        content += "\n\n[FILE TRUNCATED - Too large for validation]"
+                        total_content_bytes += len(content)
+                    else:
+                        # Read complete file
+                        content = resolved_path.read_text(errors="ignore")
+                        total_content_bytes += len(content)
+
+                    # Detect placeholders
+                    has_placeholders = any(
+                        pattern in content for pattern in self.PLACEHOLDER_PATTERNS
+                    )
+
+                    source_files.append(
+                        SourceFile(
+                            path=str(resolved_path),
+                            relative_path=str(resolved_path.relative_to(project_path)),
+                            size_bytes=size_bytes,
+                            content=content,
+                            has_placeholders=has_placeholders,
+                            extension=resolved_path.suffix,
+                            modified_time=modified_time,
+                        )
+                    )
+
+                except Exception as e:
+                    # Don't fail entire discovery if one file has issues
+                    logger.warning(f"Failed to read {resolved_path}: {e}")
+                    continue
+
+        logger.info(
+            f"Discovered {len(source_files)} files, "
+            f"total {total_content_bytes:,} bytes loaded"
+        )
+        return source_files
+
+    def _validate_runtime(self, task: Any, evidence: WorkEvidence) -> ValidationResult:
+        """Run the tests that go with the card's files.
+
+        The tests that are found say what there is to run. A card can change
+        both halves of a project, so each language's tests go to a runner of
+        their own, and all of them have to pass.
+
+        Parameters
+        ----------
+        task : Any
+            The card, for the log.
+        evidence : WorkEvidence
+            The files its builder changed.
+
+        Returns
+        -------
+        ValidationResult
+            Whether they passed, and why not. ``executed`` is False when there
+            was nothing to run; the result then says nothing about the code
+            (Codex P1 on PR #337).
+        """
+        root = Path(evidence.project_root)
+        found = self._discover_task_tests(evidence.source_files, root)
+        tests = {
+            "python": [name for name in found if name.endswith(".py")],
+            "nodejs": [name for name in found if not name.endswith(".py")],
+        }
+        if not (root / "package.json").exists():
+            tests["nodejs"] = []
+
+        issues: List[ValidationIssue] = []
+        said: List[str] = []
+        for language, names in tests.items():
+            if not names:
+                continue
+            command = self._build_test_command(language, names, root)
+            logger.info("Running the tests of card %s: %s", task.id, command)
+            # The runner's word is final: a run that failed, took too long or
+            # could not start is a real result, not a skip.
+            ran = self._run(command, root, TEST_TIMEOUT, TEST_OUTPUT)
+            if ran.timed_out:
+                issues.append(
+                    ValidationIssue(
+                        severity=ValidationSeverity.CRITICAL,
+                        issue=f"Tests timed out after {TEST_TIMEOUT:.0f} seconds",
+                        evidence=f"`{command}` did not complete in time",
+                        remediation="Optimize tests or check for infinite loops",
+                        criterion="All tests run successfully without errors",
+                    )
+                )
+            elif ran.exit_code:
+                issues += self._parse_test_failure(ran.output_tail, language)
+            if ran.exit_code:
+                said.append(f"Tests failed: {ran.output_tail[-500:]}")
+        return ValidationResult(
+            passed=not said,
+            issues=issues,
+            ai_reasoning="\n".join(said),
+            validation_time=datetime.utcnow(),
+            executed=any(tests.values()),
+        )
+
+    def _discover_task_tests(
+        self, source_files: list[SourceFile], project_root: Path
+    ) -> list[str]:
+        """Find the tests that go with the files a builder changed.
+
+        A test the builder wrote or changed is about this card, whatever it is
+        named after. Any other test goes with a changed file when it has that
+        file's name, is in the same language, and is in the place that matches:
+        beside it, or in a folder of tests laid out like the source.
+
+        Parameters
+        ----------
+        source_files : list[SourceFile]
+            The files the builder changed.
+        project_root : Path
+            The project.
+
+        Returns
+        -------
+        list[str]
+            The tests, by their path in the project.
+        """
+        changed = [Path(source_file.relative_path) for source_file in source_files]
+        return [
+            name
+            for name in self._collect_file_manifest(str(project_root))
+            if _TEST_FILE.search(name)
+            and any(_goes_with(Path(name), source) for source in changed)
+        ]
+
+    def _build_test_command(
+        self, language: str, test_files: list[str], project_root: Path
+    ) -> str:
+        """Build test command for specific files.
+
+        Automatically detects the test framework and builds appropriate command.
+
+        Parameters
+        ----------
+        language : str
+            ``python`` or ``nodejs``.
+        test_files : list[str]
+            Test files to run
+        project_root : Path
+            Project root directory
+
+        Returns
+        -------
+        str
+            Test command to execute
+        """
+        # The command goes through a shell, and a path can hold a space.
+        files_arg = " ".join(shlex.quote(name) for name in test_files)
+
+        if language == "nodejs":
+            # Read test script from package.json
+            package_json_path = project_root / "package.json"
+            if package_json_path.exists():
+                import json
+
+                try:
+                    package_data = json.loads(package_json_path.read_text())
+                    test_script = package_data.get("scripts", {}).get("test", "")
+
+                    # Map common test frameworks
+                    if "jest" in test_script:
+                        return f"npx jest {files_arg}"
+                    elif "mocha" in test_script:
+                        return f"npx mocha {files_arg}"
+                    elif "vitest" in test_script:
+                        return f"npx vitest run {files_arg}"
+                    elif "ava" in test_script:
+                        return f"npx ava {files_arg}"
+                    elif "tap" in test_script:
+                        return f"npx tap {files_arg}"
+                    else:
+                        # Use npm test if we can't detect framework
+                        return "npm test"
+                except Exception:
+                    pass
+
+            # Default fallback
+            return f"npx jest {files_arg}"
+
+        # pytest runs unittest's classes too, and unittest passes over pytest's
+        # functions without a word.
+        return f"pytest {files_arg}"
+
+    def _parse_test_failure(
+        self, error_output: str, language: str
+    ) -> list[ValidationIssue]:
+        """Parse test failure output to extract issues.
+
+        Parameters
+        ----------
+        error_output : str
+            Combined test stdout and stderr output
+        language : str
+            ``python`` or ``nodejs``.
+
+        Returns
+        -------
+        list[ValidationIssue]
+            Extracted issues from test failure
+        """
+        issues = []
+
+        # Generic patterns that work across test frameworks
+        if (
+            "Cannot find module" in error_output
+            or "ModuleNotFoundError" in error_output
+        ):
+            # Missing dependency
+            match = None
+            if "Cannot find module '" in error_output:
+                # Node.js error
+                start_idx = error_output.find("Cannot find module '") + 20
+                end_idx = error_output.find("'", start_idx)
+                if end_idx > start_idx:
+                    match = error_output[start_idx:end_idx]
+            elif "ModuleNotFoundError: No module named" in error_output:
+                # Python error - find the module name after the text
+                prefix = "ModuleNotFoundError: No module named '"
+                start_idx = error_output.find(prefix)
+                if start_idx != -1:
+                    start_idx += len(prefix)
+                    end_idx = error_output.find("'", start_idx)
+                    if end_idx > start_idx:
+                        match = error_output[start_idx:end_idx]
+
+            if match:
+                remediation = ""
+                if language == "nodejs":
+                    remediation = f"Run: npm install --save-dev {match}"
+                elif language == "python":
+                    remediation = f"Run: pip install {match}"
+
+                issues.append(
+                    ValidationIssue(
+                        severity=ValidationSeverity.CRITICAL,
+                        issue=f"Missing dependency: {match}",
+                        evidence=f"Test failed with module not found error: {match}",
+                        remediation=remediation,
+                        criterion="All tests run successfully without errors",
+                    )
+                )
+
+        # Generic test failure (no specific dependency issue)
+        if not issues:
+            issues.append(
+                ValidationIssue(
+                    severity=ValidationSeverity.CRITICAL,
+                    issue="Tests failed",
+                    evidence=error_output[-500:],  # where a runner sums up
+                    remediation="Fix failing tests before marking task complete",
+                    criterion="All tests run successfully without errors",
+                )
+            )
+
+        return issues
+
+    def _validate_with_ai(self, task: Any, evidence: WorkEvidence) -> List[str]:
+        """Validate implementation using AI analysis with retry logic.
+
+        Parameters
+        ----------
+        task : Any
+            Task with completion_criteria
+        evidence : WorkEvidence
+            Gathered evidence bundle
+
+        Returns
+        -------
+        List[str]
+            The model's answers, one for each request.
+
+        Notes
+        -----
+        A long list is reviewed ``CRITERIA_PER_REVIEW`` at a time, one request
+        after another.
+        """
+        # Early pass: no specific criteria → LLM has nothing to check and
+        # will hallucinate issues.  Returning a canned PASS response avoids
+        # 98%-false-positive Mode B runs (see health report 2026-04-26).
+        criteria = self._extract_criteria(task)
+        if not criteria:
+            logger.info(
+                f"VALIDATION: task {task.id} has no acceptance criteria — "
+                "skipping AI validation (auto-pass, nothing to check)"
+            )
+            return [
+                '{"passed": true, "issues": [], "reasoning": '
+                '"No acceptance criteria defined — auto-pass"}'
+            ]
+
+        # System instructions for validation
+        system_instructions = """\
+You are a code validation expert analyzing implementation completeness.
+Your job is to verify that source code fully implements acceptance criteria.
+You do NOT make task assignment decisions or coordinate agents.
+Focus purely on: Does the code work? Are features complete?
+
+CRITICAL RULES:
+1. Check EACH acceptance criterion has code evidence in source files
+2. FAIL if ANY criterion lacks implementation
+3. FAIL if source code contains placeholder/TODO comments for required features
+4. FAIL if source files are empty (0 bytes) when they should have implementation
+5. FAIL if obvious integrations missing (e.g., form has inputs but \
+validation.js has no functions)
+6. PASS only if ALL criteria have working implementation
+
+Focus on FUNCTIONALITY, not understanding. Code must WORK, not just exist.
+
+---
+
+"""
+
+        return [
+            self._reviewer.ask(
+                system_instructions
+                + self._build_validation_prompt(
+                    task, evidence, criteria[start : start + CRITERIA_PER_REVIEW], start
+                ),
+            )
+            for start in range(0, len(criteria), CRITERIA_PER_REVIEW)
+        ]
+
+    def _extract_criteria(self, task: Any) -> List[str]:
+        """Return everything a card asks for, as one flat list.
+
+        A card can carry two lists: the tests to write
+        (``completion_criteria``) and what must be true when it works
+        (``acceptance_criteria``, where the decomposer also writes the signs
+        of success a user sees and the ways the feature tends to break).
+        The review reads both (#1167); it used to stop at the first.
+
+        Parameters
+        ----------
+        task : Any
+            Task object. ``completion_criteria`` is a list of strings, or on
+            older boards a JSON dict holding one; ``acceptance_criteria`` is
+            ``List[str]``.
+
+        Returns
+        -------
+        List[str]
+            The tests, then the rest, each criterion once; empty if none.
+
+        Notes
+        -----
+        The dict's shape varies by decomposer strategy.  Iterating it
+        directly yields keys, not criteria.  We look for list values inside
+        the dict instead.
+        """
+        found: List[Any] = []
+        cc = getattr(task, "completion_criteria", None)
+        if isinstance(cc, dict):
+            # Look for a list value — common keys first, then any.
+            named = [
+                cc.get(key)
+                for key in ("criteria", "items", "acceptance_criteria", "checklist")
+            ]
+            found += next(
+                (v for v in [*named, *cc.values()] if isinstance(v, list) and v), []
+            )
+        elif isinstance(cc, list):
+            found += cc
+
+        ac = getattr(task, "acceptance_criteria", None)
+        if isinstance(ac, list):
+            found += ac
+
+        # Only exact repeats go: a letter's case can be the whole requirement.
+        return list(dict.fromkeys(str(criterion) for criterion in found))
+
+    def _build_validation_prompt(
+        self,
+        task: Any,
+        evidence: WorkEvidence,
+        criteria: Optional[List[str]] = None,
+        already_asked: int = 0,
+    ) -> str:
+        """Build AI prompt for validation.
+
+        Parameters
+        ----------
+        task : Any
+            Task with completion_criteria
+        evidence : WorkEvidence
+            Evidence bundle
+        criteria : Optional[List[str]]
+            The criteria to ask about; all of the card's by default.
+        already_asked : int
+            How many of the card's criteria earlier requests asked about, so
+            that each keeps its number.
+
+        Returns
+        -------
+        str
+            Formatted validation prompt
+        """
+        prompt_parts = [
+            f"TASK: {task.name}",
+            f"DESCRIPTION: {task.description}",
+            "\nACCEPTANCE CRITERIA (ALL must be met):",
+        ]
+
+        # Everything the card asks for: its tests and its outcomes.
+        if criteria is None:
+            criteria = self._extract_criteria(task)
+        if not criteria:
+            # No actionable criteria — the LLM has nothing specific to
+            # check and will hallucinate issues. Skip AI validation by
+            # returning a canned pass prompt that _parse_validation_response
+            # recognises as all-pass.  The caller (_validate_with_ai) wraps
+            # this in the same LLM call, so we signal "no criteria" by
+            # injecting a sentinel that the system instruction won't trigger
+            # on: the LLM sees no criteria list and the instruction "PASS
+            # only if ALL criteria have working implementation" vacuously
+            # applies to zero criteria.
+            prompt_parts.append(
+                "(No specific acceptance criteria defined for this task — "
+                "auto-passing. Add criteria to the task spec to enable "
+                "substantive validation.)"
+            )
+        else:
+            for i, criterion in enumerate(criteria, already_asked + 1):
+                prompt_parts.append(f"{i}. {criterion}")
+
+        # Add file manifest — existence proof for every file in the project.
+        # This lets the LLM verify "does pyproject.toml exist?" without
+        # needing its content. Files in the manifest but absent from the
+        # source file section below exist but aren't readable (wrong
+        # extension or excluded by SOURCE_EXTENSIONS) — the LLM must NOT
+        # report them as missing. Only files absent from BOTH the manifest
+        # AND the source files section are truly missing.
+        if evidence.file_manifest:
+            prompt_parts.append("\n\nPROJECT FILE MANIFEST (every file that exists):")
+            for path in evidence.file_manifest:
+                prompt_parts.append(f"  {path}")
+            prompt_parts.append(
+                "\nNOTE: Files listed above exist in the project. "
+                "If a file appears in the manifest but not in the source "
+                "files section below, it exists but its content is not "
+                "shown. Do NOT report manifest-listed files as missing."
+            )
+
+        # Add discovered source files with full content (no truncation).
+        # Previously content was truncated to 8KB per file which caused
+        # LLM hallucinations — the validator had to infer code it
+        # couldn't see, producing plausible-but-false violations. Full
+        # context eliminates ~70% of false positives per Kaia's review.
+        # Line numbers are prepended so the LLM can cite specific lines
+        # and the post-validation checker can verify the citations
+        # against actual file content.
+        prompt_parts.append("\n\nEVIDENCE - DISCOVERED SOURCE FILES:")
+        for source_file in evidence.source_files:
+            file_info = f"\nSource File: {source_file.relative_path} ({source_file.size_bytes} bytes)"  # noqa: E501
+            if source_file.has_placeholders:
+                file_info += " [CONTAINS PLACEHOLDERS]"
+            if source_file.is_empty():
+                file_info += " [EMPTY FILE]"
+
+            prompt_parts.append(file_info)
+            # Prefix each line with its line number (1-indexed) so the
+            # LLM can cite ``file:line`` and quote exact content. This
+            # anchors the LLM's reasoning in verifiable evidence.
+            numbered_lines = [
+                f"  {lineno:5d}: {line}"
+                for lineno, line in enumerate(source_file.content.splitlines(), start=1)
+            ]
+            prompt_parts.append(
+                "  Content (line-numbered):\n" + "\n".join(numbered_lines)
+            )
+
+        # Add validation instructions.
+        #
+        # The examination is asked for before the verdict, for each criterion
+        # and overall: asked for PASS or FAIL first, the reviewer opened all
+        # 21 answers of a paid test with PASS, and 15 of those programs had a
+        # planted fault (#1167).
+        #
+        # Every fault must quote the code it is about. ``_verify_citations``
+        # looks the quote up in the file and drops a fault whose quote is not
+        # there, which is what stops a model from inventing one.
+        prompt_parts.append("""
+
+YOUR JOB: Take the acceptance criteria one at a time, in order. For each, \
+first find the code that would have to do it and say what that code really \
+does. Only then decide whether the criterion is met. Write no overall result \
+until you have been through all of them.
+
+You have the FULL source file contents with line numbers. Do NOT guess about \
+code you can't see: you can see everything.
+
+OUTPUT FORMAT, for every criterion:
+
+CRITERION N
+   CODE: [relative/path/to/file.ext:LINE] [what that code does, in one or two \
+sentences, and anything the criterion asks for that it does not do]
+✅ CRITERION N: met
+
+OR, when it is not met:
+
+CRITERION N
+   CODE: [as above]
+❌ CRITERION N: [criterion text]
+   SEVERITY: CRITICAL/MAJOR/MINOR
+   EVIDENCE: [relative/path/to/file.ext:LINE]
+   QUOTE: `exact code text from there`
+   EXPLANATION: [why this violates the criterion]
+   REMEDIATION: [specific fix, ideally with a file:line to change]
+
+After the last criterion, on a line of its own:
+
+VALIDATION RESULT: PASS or FAIL
+
+It is FAIL if any criterion is marked ❌.
+
+HOW TO DECIDE:
+- Check every part. A criterion that asks for two things ("removes the item \
+and saves the list") is met only when the code does both.
+- Judge what runs. A name, a comment or a docstring that says something is \
+done does not show that it is done.
+- Something missing counts. Cite the function it should be in and quote a \
+line of that function.
+- A criterion that names a "known failure mode" says what must NOT happen. \
+It is met only when the code prevents it.
+- Do NOT mark ❌ for "looks incomplete" or "might not handle X". If you \
+cannot say which code is wrong, or where something is missing, there is no \
+violation to report.
+
+CITATION RULES (enforced by the grader, which drops a ❌ that breaks them):
+- For CODE-LEVEL issues (wrong logic, missing call, bad signature): cite \
+`path/to/file.ext:LINE` and include a QUOTE, copied from that file without \
+the line numbers. It may be several lines.
+- For FILE-LEVEL STRUCTURAL issues (a required file that is empty or holds \
+only TODO/FIXME placeholders): cite `path/to/file.ext:STRUCTURAL` and omit \
+the QUOTE. The grader checks that the file is actually empty or a stub, so do \
+not use STRUCTURAL for files that contain real code.""")
+
+        return "\n".join(prompt_parts)
+
+    def _read_answers(self, answers: List[str]) -> ValidationResult:
+        """Read the answer to each request and put the results together.
+
+        Parameters
+        ----------
+        answers : List[str]
+            What the model said, one text for each part of the card's
+            criteria. Each is read by itself, since it may be JSON or text.
+
+        Returns
+        -------
+        ValidationResult
+            Every fault found; passed only when every part passed.
+        """
+        parts = [self._parse_validation_response(answer) for answer in answers]
+        return ValidationResult(
+            passed=all(part.passed for part in parts),
+            issues=[issue for part in parts for issue in part.issues],
+            ai_reasoning="\n\n".join(part.ai_reasoning for part in parts),
+            validation_time=datetime.utcnow(),
+        )
+
+    def _parse_validation_response(self, ai_response: str) -> ValidationResult:
+        """Parse AI validation response into ValidationResult.
+
+        Supports both JSON and text formats for robustness across different AI models.
+
+        Parameters
+        ----------
+        ai_response : str
+            AI's validation analysis
+
+        Returns
+        -------
+        ValidationResult
+            Parsed validation result
+        """
+        # Try JSON parsing first (more robust)
+        try:
+            import json
+
+            response_stripped = ai_response.strip()
+            if response_stripped.startswith("{"):
+                return self._parse_json_response(response_stripped)
+        except (json.JSONDecodeError, KeyError, ValueError) as e:
+            logger.debug(f"JSON parsing failed, falling back to text: {e}")
+
+        # Fall back to text parsing
+        return self._parse_text_response(ai_response)
+
+    def _parse_json_response(self, json_str: str) -> ValidationResult:
+        """Parse JSON-formatted validation response.
+
+        Parameters
+        ----------
+        json_str : str
+            JSON string from AI
+
+        Returns
+        -------
+        ValidationResult
+            Parsed result
+        """
+
+        data = json.loads(json_str)
+        passed = data.get("passed", False)
+
+        issues = []
+        for issue_data in data.get("issues", []):
+            issues.append(
+                ValidationIssue(
+                    severity=ValidationSeverity[
+                        issue_data.get("severity", "CRITICAL").upper()
+                    ],
+                    issue=issue_data.get("issue", "Unknown issue"),
+                    evidence=issue_data.get("evidence", "No evidence provided"),
+                    remediation=issue_data.get(
+                        "remediation", "No remediation provided"
+                    ),
+                    criterion=issue_data.get("criterion", "Unknown criterion"),
+                )
+            )
+
+        return ValidationResult(
+            passed=passed,
+            issues=issues,
+            ai_reasoning=data.get("reasoning", json_str),
+            validation_time=datetime.utcnow(),
+        )
+
+    def _parse_text_response(self, ai_response: str) -> ValidationResult:
+        """Parse text-formatted validation response (emoji-based).
+
+        Two-pass block-based parser. The first pass splits the
+        response into issue blocks delimited by ``❌`` markers. The
+        second pass scans each block for the four metadata keywords
+        (``severity``, ``evidence``, ``remediation``, ``criterion``)
+        in a case-insensitive, position-agnostic way.
+
+        This replaces the prior implementation that used
+        ``line.startswith("EVIDENCE:")`` with case-sensitive matching
+        at line-start only. That approach produced the "No evidence
+        provided" fallback for every issue when the validator LLM
+        emitted freeform markdown with ``### CRITERION`` headers,
+        prose evidence in the lines after the ``❌`` marker, or
+        lowercase/title-case keywords. GH-320 Experiment 4 hit this
+        bug ~10 times per agent and blocked task completion.
+
+        Parameters
+        ----------
+        ai_response : str
+            Text response from AI. Expected format uses ``❌`` to
+            mark issue starts and ``EVIDENCE:``/``REMEDIATION:``/
+            ``CRITERION:``/``SEVERITY:`` keywords to provide metadata.
+            Tolerates keyword case variation and allows freeform
+            prose between the ``❌`` marker and the first keyword.
+
+        Returns
+        -------
+        ValidationResult
+            Parsed result. When a block has no explicit EVIDENCE
+            keyword, any non-keyword prose lines between the ``❌``
+            marker and the next keyword (or next ``❌`` / EOF) are
+            captured as the evidence text so downstream consumers
+            see meaningful information instead of "No evidence
+            provided".
+        """
+        # The result is asked for last, after the examination, so the last
+        # one written counts; a fault found counts whatever the result says.
+        # Without a PASS it is a FAIL.
+        results = _RESULT_LINE.findall(ai_response)
+        passed = bool(results) and results[-1].upper() == "PASS"
+        if not results:
+            logger.warning("The review's answer has no result line; was it cut off?")
+
+        # ---- Pass 1: split into issue blocks ----
+        # Each block begins with a line containing ``❌`` and ends
+        # at the next such line, the next criterion, or
+        # end-of-response. The preamble before the first ``❌``
+        # is discarded (it's the VALIDATION RESULT header or prose).
+        lines = ai_response.split("\n")
+        blocks: list[list[str]] = []
+        current_block: list[str] = []
+        in_block = False
+
+        for line in lines:
+            stripped = line.strip()
+            is_new_issue = "❌" in stripped
+            # A block ends where the next criterion, or the overall result,
+            # begins. Subheadings like ``### Evidence`` or
+            # ``### Remediation`` are legitimate metadata *inside* an
+            # issue block and must NOT close it (Codex P1 on #331).
+            is_criterion_header = in_block and bool(_NEXT_CRITERION.match(stripped))
+
+            if is_new_issue:
+                if current_block:
+                    blocks.append(current_block)
+                current_block = [stripped]
+                in_block = True
+            elif is_criterion_header:
+                # Criterion header inside an issue block closes the
+                # current block; the header itself is not part of
+                # any issue (it's just a criterion marker).
+                if current_block:
+                    blocks.append(current_block)
+                current_block = []
+                in_block = False
+            elif in_block:
+                current_block.append(stripped)
+
+        if current_block:
+            blocks.append(current_block)
+
+        # ---- Pass 2: extract metadata from each block ----
+        issues: list[ValidationIssue] = []
+        for block in blocks:
+            issue_data = self._extract_issue_from_block(block)
+            if issue_data:
+                issues.append(self._create_issue_from_dict(issue_data))
+
+        return ValidationResult(
+            passed=passed,
+            issues=issues,
+            ai_reasoning=ai_response,
+            validation_time=datetime.utcnow(),
+        )
+
+    def _extract_issue_from_block(self, block: list[str]) -> Optional[dict[str, str]]:
+        """Extract issue metadata from a single ``❌``-delimited block.
+
+        Scans the block's lines for the four metadata keywords in a
+        case-insensitive, position-agnostic way. Keywords may appear
+        at the start of a line, indented, or mid-line (e.g.
+        ``Evidence: ...``). Any freeform prose between the ``❌``
+        marker and the first keyword is captured as the evidence
+        text when no explicit ``EVIDENCE:`` keyword is found.
+
+        Parameters
+        ----------
+        block : list[str]
+            Lines belonging to one issue, starting with the line
+            containing ``❌``.
+
+        Returns
+        -------
+        Optional[dict[str, str]]
+            Dict with ``issue``/``severity``/``evidence``/
+            ``remediation``/``criterion`` keys; the evidence ends with the
+            quoted code and the explanation, when given. Returns ``None`` if
+            the block doesn't contain a ``❌`` marker (defensive —
+            callers should only pass valid issue blocks).
+        """
+        if not block:
+            return None
+
+        # First line contains the ``❌`` marker and the issue title
+        first_line = block[0]
+        if "❌" not in first_line:
+            return None
+
+        # Extract issue title: strip "N. " number prefix, strip the
+        # ``❌`` emoji, strip trailing " - " qualifier.
+        issue_text = first_line
+        if ". " in issue_text:
+            parts = issue_text.split(". ", 1)
+            if len(parts) > 1:
+                issue_text = parts[1]
+        issue_text = issue_text.replace("❌", "").strip()
+        if " - " in issue_text:
+            issue_text = issue_text.split(" - ")[0].strip()
+
+        issue_data: dict[str, str] = {"issue": issue_text}
+
+        # Field names we extract from the block
+        field_names = (
+            "severity",
+            "evidence",
+            "quote",
+            "explanation",
+            "remediation",
+            "criterion",
+        )
+
+        # Lines accumulated per field via markdown subheading
+        # sections (e.g. ``### Evidence`` followed by prose). Inline
+        # ``Evidence: <value>`` still takes precedence via
+        # ``setdefault`` below.
+        sections: dict[str, list[str]] = {name: [] for name in field_names}
+
+        # Prose lines appearing before any keyword or subheading —
+        # used as evidence fallback when no evidence section exists.
+        prose_fallback: list[str] = []
+
+        # Which field, if any, subsequent prose lines belong to.
+        current_section: Optional[str] = None
+
+        for line in block[1:]:
+            if not line:
+                continue
+
+            line_lower = line.lower()
+
+            # 1) Markdown subheading section switcher.
+            #    ``### Evidence``, ``### Remediation``, etc. become
+            #    section markers that route following prose lines
+            #    into the matching field. ``### CRITERION N: ...``
+            #    was already handled in pass 1 as a block delimiter,
+            #    so any ``### CRITERION`` we see here is a subheading
+            #    inside a single issue that we should ignore.
+            header_text = line.lstrip("#").strip().lower().removesuffix(":").strip()
+            names_a_field = header_text in field_names
+            # In quoted code, a line that starts with ``#`` is a comment
+            # unless it names a field.
+            if line.startswith("#") and (names_a_field or current_section != "quote"):
+                if names_a_field:
+                    current_section = header_text
+                else:
+                    # Unknown subheading — stop routing prose into
+                    # whatever section we were in (defensive).
+                    current_section = None
+                continue
+
+            # 2) Inline ``Keyword: value`` form.
+            matched_keyword: Optional[str] = None
+            for keyword in field_names:
+                if line_lower.startswith(keyword + ":"):
+                    matched_keyword = keyword
+                    break
+
+            if matched_keyword:
+                value = line[len(matched_keyword) + 1 :].strip()
+                if matched_keyword == "quote":
+                    # Quoted code can go on over the next lines.
+                    current_section = "quote"
+                    sections["quote"].append(value)
+                elif value:
+                    # Value on same line as keyword — set directly.
+                    if matched_keyword == "severity":
+                        value = value.lower()
+                    issue_data.setdefault(matched_keyword, value)
+                    current_section = None
+                else:
+                    # Bare ``Evidence:`` with value on following
+                    # lines — treat like a subheading switcher.
+                    current_section = matched_keyword
+                continue
+
+            # 3) Non-keyword prose line. Route to the current
+            # section if we're in one, otherwise accumulate as
+            # pre-section prose for evidence fallback.
+            if current_section:
+                sections[current_section].append(line)
+            else:
+                prose_fallback.append(line)
+
+        # Fold accumulated section content into ``issue_data``
+        # without clobbering values that an inline ``Keyword: value``
+        # already set. This preserves the existing precedence rule
+        # (first explicit value wins).
+        for field_name, lines in sections.items():
+            if lines and field_name not in issue_data:
+                joined = ("\n" if field_name == "quote" else " ").join(lines).strip()
+                if field_name == "severity":
+                    joined = joined.lower()
+                issue_data[field_name] = joined
+
+        # Prose-before-any-section fallback for evidence. This is
+        # the core GH-320 Experiment 4 fix: freeform prose following
+        # the ``❌`` marker becomes the evidence text instead of
+        # being silently dropped.
+        if "evidence" not in issue_data and prose_fallback:
+            issue_data["evidence"] = " ".join(prose_fallback).strip()
+
+        # The builder gets the evidence, so the code and the reason go with it.
+        for field_name, label in (("quote", "QUOTE"), ("explanation", "WHY")):
+            if text := issue_data.pop(field_name, ""):
+                issue_data["evidence"] = (
+                    f"{issue_data.get('evidence', '')}\n{label}: {text}".strip()
+                )
+
+        return issue_data
+
+    def _verify_citations(
+        self,
+        result: ValidationResult,
+        evidence: WorkEvidence,
+        task_id: Optional[str] = None,
+    ) -> ValidationResult:
+        """Drop the faults that the code does not bear out.
+
+        A model can invent a fault. It cannot invent code that is in the file,
+        so every fault has to name a file and quote it (issue #337). What
+        counts is that the file says so: which line of a range the words stand
+        on, a model often gets wrong, and a check of the first line cited threw
+        away faults that were real (#1167).
+
+        Parameters
+        ----------
+        result : ValidationResult
+            What the model found.
+        evidence : WorkEvidence
+            The files it was shown.
+        task_id : Optional[str]
+            The card, for the log.
+
+        Returns
+        -------
+        ValidationResult
+            The faults that stand. It passed when none does.
+        """
+        if not result.issues:
+            return result
+        contents = {f.relative_path: f.content for f in evidence.source_files}
+        stand: List[ValidationIssue] = []
+        for issue in result.issues:
+            doubt = self._doubt(issue, contents)
+            if doubt:
+                logger.warning(
+                    "[task %s] A fault is dropped: %s: %r",
+                    task_id,
+                    doubt,
+                    issue.issue[:80],
+                )
+            else:
+                stand.append(issue)
+        return ValidationResult(
+            passed=not stand,
+            issues=stand,
+            ai_reasoning=(
+                f"{result.ai_reasoning}\n\n[citation verification: kept "
+                f"{len(stand)}, dropped {len(result.issues) - len(stand)}]"
+            ),
+            validation_time=result.validation_time,
+            executed=result.executed,
+        )
+
+    def _doubt(self, issue: ValidationIssue, contents: Dict[str, str]) -> str:
+        """Say why a fault cannot be believed, or return an empty string.
+
+        Parameters
+        ----------
+        issue : ValidationIssue
+            The fault.
+        contents : Dict[str, str]
+            The text of each file the model was shown, by its path.
+
+        Returns
+        -------
+        str
+            The reason, for the log.
+        """
+        # EVIDENCE is where the citation is asked for; models also put it in
+        # the advice or in the fault itself.
+        said = f"{issue.evidence} {issue.remediation} {issue.issue}"
+        cited = self._cited_files(said, contents, "STRUCTURAL")
+        if cited:
+            # A whole file is at fault: empty, or placeholders only.
+            files = cited[0]
+            if any(self._is_structurally_empty(contents[f]) for f in files):
+                return ""
+            return f"{files} holds real code"
+        cited = self._cited_files(said, contents, r"\d+")
+        if not cited:
+            return "it names no line of a file that was shown"
+        files, line = cited
+        quote = self._quoted_code(issue.evidence)
+        if quote:
+            if any(self._is_in_file(quote, contents[f]) for f in files):
+                return ""
+            return f"its quote is not in {files}"
+        if any(0 < int(line) <= len(contents[f].splitlines()) for f in files):
+            return ""
+        return f"{files} has no line {line}"
+
+    @staticmethod
+    def _quoted_code(evidence: str) -> str:
+        """Return the code a fault quotes, or an empty string.
+
+        Parameters
+        ----------
+        evidence : str
+            The evidence of one fault, as ``_extract_issue_from_block`` built
+            it, or as a model gave it in JSON.
+
+        Returns
+        -------
+        str
+            The text after ``QUOTE:``, else the first text in backticks. The
+            explanation is left out: code named there need not be in the file.
+        """
+        shown = evidence.split("\nWHY:")[0]
+        _, marked, quote = shown.partition("QUOTE:")
+        if marked:
+            return quote.strip()
+        found = re.search(r"`([^`]+)`", shown)
+        return found.group(1) if found else ""
+
+    @staticmethod
+    def _is_in_file(quote: str, content: str) -> bool:
+        """Say whether every line of a quote is in the file.
+
+        Parameters
+        ----------
+        quote : str
+            Code as a model quoted it: perhaps indented another way, with
+            line numbers, in backticks, or with lines left out (``...``).
+        content : str
+            The file.
+
+        Returns
+        -------
+        bool
+            True when each line of code quoted stands in the file, spaces
+            aside. False when one does not, or none is left to look for.
+        """
+        text = " ".join(content.split())
+        # Whole fence lines go before the backticks around a quote do, or
+        # the language a fence names would be left behind as code.
+        code = "\n".join(
+            line for line in quote.splitlines() if not _NO_CODE.fullmatch(line.strip())
+        )
+        lines = [
+            " ".join(_LINE_NUMBER.sub("", line).split())
+            for line in code.strip().strip("`").splitlines()
+        ]
+        wanted = [line for line in lines if line]
+        return bool(wanted) and all(line in text for line in wanted)
+
+    @staticmethod
+    def _cited_files(
+        said: str, shown: Iterable[str], place: str
+    ) -> Optional[Tuple[List[str], str]]:
+        """Find the first ``file:place`` in what a model said.
+
+        The names of the files are known, so they are what is looked for. A
+        pattern for "something like a path" stops at a space or a bracket, and
+        a file name may hold either.
+
+        Parameters
+        ----------
+        said : str
+            The model's words.
+        shown : Iterable[str]
+            The paths of the files it was shown.
+        place : str
+            A pattern for what follows the colon.
+
+        Returns
+        -------
+        Optional[Tuple[List[str], str]]
+            The files that can be meant, and the place. The file with exactly
+            the path given; without one, every file whose path ends with it,
+            whole names compared, so ``calc.py`` is not ``mycalc.py``. None
+            when no file shown is named.
+        """
+        paths = list(shown)
+        meant: Dict[str, List[str]] = {}
+        for path in paths:
+            parts = path.split("/")
+            for start in range(len(parts)):
+                meant.setdefault("/".join(parts[start:]), []).append(path)
+        meant.update({path: [path] for path in paths})
+        if not meant:
+            return None
+        # The longest first, so that "calc math.py" is not read as "math.py".
+        names = "|".join(re.escape(n) for n in sorted(meant, key=len, reverse=True))
+        found = re.search(rf"(?<![\w./\-])(?:\./)?({names}):({place})", said)
+        return (meant[found.group(1)], found.group(2)) if found else None
+
+    @staticmethod
+    def _is_structurally_empty(content: str) -> bool:
+        """Check whether a file is empty or a placeholder-only stub.
+
+        Used to verify ``file:STRUCTURAL`` citations (Codex P2 on
+        PR #337). A file counts as structurally empty when it has
+        no real content — zero bytes, whitespace only, or exclusively
+        comment/TODO/FIXME placeholders that don't implement
+        anything.
+
+        Parameters
+        ----------
+        content : str
+            Full file content as read from disk.
+
+        Returns
+        -------
+        bool
+            True if the file is empty or stub-only, False if it
+            contains real code.
+        """
+        if not content or not content.strip():
+            return True
+
+        stub_markers = ("todo", "fixme", "xxx", "placeholder", "stub")
+        real_lines = 0
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            # Treat comment-only lines as non-real if they contain a
+            # stub marker. This catches ``# TODO: implement later``
+            # stubs while still rejecting files with real comments
+            # alongside real code.
+            stripped = line.lstrip("#/*-; ").lower()
+            if any(marker in stripped for marker in stub_markers) and len(line) < 80:
+                continue
+            real_lines += 1
+
+        return real_lines == 0
+
+    def _create_issue_from_dict(self, issue_dict: dict[str, str]) -> ValidationIssue:
+        """Create ValidationIssue from parsed dictionary.
+
+        Parameters
+        ----------
+        issue_dict : dict[str, str]
+            Parsed issue data
+
+        Returns
+        -------
+        ValidationIssue
+            Created validation issue
+        """
+        # Map severity string to enum
+        severity_str = issue_dict.get("severity", "critical")
+        severity_map = {
+            "critical": ValidationSeverity.CRITICAL,
+            "major": ValidationSeverity.MAJOR,
+            "minor": ValidationSeverity.MINOR,
+        }
+        severity = severity_map.get(severity_str, ValidationSeverity.CRITICAL)
+
+        return ValidationIssue(
+            severity=severity,
+            issue=issue_dict.get("issue", "Unknown issue"),
+            evidence=issue_dict.get("evidence", "No evidence provided"),
+            remediation=issue_dict.get("remediation", "No remediation provided"),
+            criterion=issue_dict.get("criterion", "Unknown criterion"),
+        )

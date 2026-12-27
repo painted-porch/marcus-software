@@ -67,10 +67,6 @@ class WorkEvidence:
     ----------
     source_files : list[SourceFile]
         Discovered source files from project_root
-    design_artifacts : list[dict[str, Any]]
-        Design documents logged via log_artifact()
-    decisions : list[dict[str, Any]]
-        Architectural decisions from get_task_context()
     project_root : str
         Root directory where source files were discovered
     collection_time : datetime
@@ -78,8 +74,6 @@ class WorkEvidence:
     """
 
     source_files: list[SourceFile]
-    design_artifacts: list[dict[str, Any]]
-    decisions: list[dict[str, Any]]
     project_root: str
     file_manifest: list[str] = field(default_factory=list)
     collection_time: datetime = field(default_factory=lambda: datetime.utcnow())

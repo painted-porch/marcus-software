@@ -71,8 +71,6 @@ class TestWorkEvidence:
         found = [
             WorkEvidence(
                 source_files=files,
-                design_artifacts=[],
-                decisions=[],
                 project_root="/p",
             ).has_source_files()
             for files in ([], [source])
