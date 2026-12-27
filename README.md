@@ -124,6 +124,7 @@ Without it nothing is reviewed.
 | pass, or there are none | cannot be asked | passes; the evidence says that nobody reviewed it |
 
 A model's word alone never ends a card: the kernel gives a card up after three redos, with everything that waits for it.
+So when no redo is left and only the model objects, the work passes and the evidence says why.
 The close's `review` field holds `result` (`clear`, `objected` or `not_done`), `tests` (`passed` or `none`), `faults` and `why`.
 
 The model is asked through Claude Code, so `claude` must be installed and signed in, and the review uses that subscription.

@@ -9,9 +9,10 @@ found. This says what the verifier does about it:
   it found goes into the check card's evidence;
 - **a model's word alone never ends a card.** The kernel lets a card be sent
   back three times and then gives it up, and everything that waits for it. So
-  when only the model objects, and it says the same thing again or has sent
-  the card back :data:`SENT_BACK_BY_THE_MODEL` times, the work passes and the
-  evidence says that it was overruled. The kernel's own review did the same
+  when only the model objects, and it says the same thing again, has sent the
+  card back :data:`SENT_BACK_BY_THE_MODEL` times, or the kernel will not have
+  the card redone any more (failed commands count too), the work passes and
+  the evidence says that it was overruled. The kernel's own review did the same
   after three refusals, since a model that insisted had stopped 64 cards for
   good (painted-porch/marcus, health report of 2026-04-26);
 - when the model cannot be asked, the work passes and the evidence says that
@@ -21,7 +22,7 @@ found. This says what the verifier does about it:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Protocol, Tuple
@@ -38,7 +39,7 @@ from marcus_software.validation.work_analyzer import Checkout, WorkAnalyzer
 logger = logging.getLogger(__name__)
 
 #: How often a card is sent back when only the model objects. One less than
-#: the kernel allows, so that it is never the model that uses up the last.
+#: the kernel allows, which leaves one for what a command finds.
 SENT_BACK_BY_THE_MODEL = 2
 
 
@@ -68,6 +69,15 @@ class Review:
     faults: Tuple[ValidationIssue, ...] = ()
     sends_back: bool = False
     why: str = ""
+
+    @property
+    def only_the_model(self) -> bool:
+        """Whether the work goes back on nothing but the model's word."""
+        return self.sends_back and self.result == "objected"
+
+    def overruled(self, why: str) -> Review:
+        """Return this review with its faults kept and no longer decisive."""
+        return replace(self, sends_back=False, why=why)
 
     def to_evidence(self) -> Dict[str, Any]:
         """Return the review as the ``review`` field of the close's evidence."""

@@ -1178,6 +1178,65 @@ class TestTheReview:
         assert not (tmp_path / "where" / "node_modules").is_symlink()
 
 
+class TestTheModelNeverEndsACard:
+    """At the redo limit a model's word alone lets the work through (marcus#975)."""
+
+    LIMIT = {
+        "request_task_redo": {"success": False, "error": "max_redo_count_exceeded"},
+        "request_task_decline": {"success": True, "status": "declined"},
+    }
+
+    def _verify(
+        self, tmp_path: Path, review: Review, lander: FakeLander
+    ) -> Tuple[Any, FakeAgent]:
+        """Verify one card that the review rejects and the kernel will not redo."""
+        agent = FakeAgent([ASSIGNED], replies=self.LIMIT)
+
+        def check(repo: Path, plan: Plan) -> Verdict:
+            passed = _passing(repo, plan)
+            return replace(
+                passed, passed=False, reasons=("It does not split",), review=review
+            )
+
+        return Verifier(agent, tmp_path, check, lander).verify_one(), agent
+
+    def test_the_work_lands_and_the_card_closes(self, tmp_path: Path) -> None:
+        """Its commands passed; only the model objected."""
+        lander = FakeLander()
+
+        outcome, agent = self._verify(tmp_path, OBJECTED, lander)
+
+        assert (
+            outcome.status,
+            lander.landed,
+            "request_task_decline" in _tools(agent),
+        ) == (
+            "passed",
+            [("x", BASE, HEAD)],
+            False,
+        )
+
+    def test_the_evidence_keeps_the_fault_and_says_why(self, tmp_path: Path) -> None:
+        """A reader sees that the model was overruled, and over what."""
+        _, agent = self._verify(tmp_path, OBJECTED, FakeLander())
+
+        evidence = agent.reports[-1]["evidence"]
+        assert (
+            evidence["verdict"],
+            len(evidence["review"]["faults"]),
+            "most times allowed" in evidence["review"]["why"],
+        ) == ("passed", 1, True)
+
+    def test_failing_tests_still_end_it(self, tmp_path: Path) -> None:
+        """The card's own tests are no opinion."""
+        failed = Review("tests_failed", "failed", (FAULT,), sends_back=True)
+        lander = FakeLander()
+
+        outcome, _ = self._verify(tmp_path, failed, lander)
+
+        assert (outcome.status, lander.landed) == ("declined", [])
+
+
 class TestWhatTheReviewCost:
     """The board's ledger hears of it, against the check card."""
 

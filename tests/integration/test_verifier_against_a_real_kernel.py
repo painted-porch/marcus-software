@@ -510,3 +510,37 @@ def test_a_failing_test_sends_the_card_back_unread(
         False,
     )
     assert "1 failed" in str(again)
+
+
+def test_when_no_redo_is_left_the_models_word_does_not_end_the_card(
+    running_kernel: kernel_server.ServerUnderTest,
+    tmp_path: Path,
+    seen: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three failed commands use up the redos; then only the model objects.
+
+    The kernel refuses a fourth redo, and the work lands with the objection
+    in its evidence. A kernel before contract 2.9.0 keeps the check held after
+    a redo, so there this cannot be played.
+    """
+    monkeypatch.setenv("ANSWER", FAULT)
+    monkeypatch.setenv("COMMAND_EXITS", "1")
+    url, (repo, _) = running_kernel.url, _make_repo(tmp_path)
+    project = _seed(url, "last", repo, "exit $COMMAND_EXITS", checked_card=ASKED_FOR)
+    builder = _agent(url, "last-builder", project)
+    verifier = _reviewing(url, "last", project, repo)
+    for _ in range(3):
+        _build(builder, repo)
+        assert verifier.verify_one(max_asks=1).status == "rejected"
+        if verifier.agent.task is not None:
+            return
+    _build(builder, repo)
+    monkeypatch.setenv("COMMAND_EXITS", "0")
+
+    outcome = verifier.verify_one(max_asks=1)
+
+    review = outcome.to_json()["detail"]["review"]
+    assert (outcome.status, review["result"]) == ("passed", "objected")
+    assert "most times allowed" in review["why"]
+    assert _parser_on_main(repo)

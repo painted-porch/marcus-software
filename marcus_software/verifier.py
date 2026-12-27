@@ -45,7 +45,7 @@ import shutil
 import subprocess  # nosec B404 - the verifier runs git and the card's commands
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
@@ -792,7 +792,22 @@ class Verifier:
         card = implement_card_of(task) or str(card_id)
         if not verdict.passed:
             self.lander.remember_rejected(card, verdict.baseline, verdict.commit)
-            return self._send_back(task, card_id, list(verdict.reasons), verdict)
+            review = verdict.review
+            by_the_model = review is not None and review.only_the_model
+            sent = self._send_back(
+                task, card_id, list(verdict.reasons), verdict, give_up=not by_the_model
+            )
+            if review is None or sent.status != "redo_limit":
+                return sent
+            # A model's word alone never ends a card (marcus_software.review).
+            overruled = review.overruled(
+                "the card was sent back the most times allowed, and its commands pass"
+            )
+            verdict = replace(verdict, passed=True, reasons=(), review=overruled)
+            self.agent.decide(
+                f"Let the work on {card} through",
+                f"{overruled.why}; only the " "model that reviewed it objects",
+            )
         # Before the close, never after: the close opens the cards that build
         # on this work, and they start from main (marcus#968).
         landing = self.lander.land(card, verdict.baseline, verdict.commit)
@@ -866,6 +881,7 @@ class Verifier:
         card_id: Optional[str],
         reasons: List[str],
         detail: Any,
+        give_up: bool = True,
     ) -> Outcome:
         """
         Send failed work back while this agent still holds its verify card.
@@ -888,11 +904,16 @@ class Verifier:
             Why the work failed.
         detail : Any
             The verdict or reason kept on the outcome.
+        give_up : bool
+            Whether to decline this card when the kernel will not have the
+            work redone any more. When False the card stays held, for the
+            caller to close.
 
         Returns
         -------
         Outcome
-            ``rejected``, ``declined``, ``cannot_send_back`` or ``error``.
+            ``rejected``, ``declined``, ``cannot_send_back`` or ``error``;
+            ``redo_limit`` instead of ``declined`` when ``give_up`` is False.
         """
         implement = implement_card_of(task)
         why = "; ".join(reasons)
@@ -923,6 +944,8 @@ class Verifier:
             # Before contract 2.9.0 the kernel leaves this card held; its
             # claim lapses back to the board.
             return Outcome("rejected", card_id, detail)
+        if reply.get("error") == REDO_LIMIT and not give_up:
+            return Outcome("redo_limit", card_id, detail)
         if reply.get("error") == REDO_LIMIT:
             return self._decline(
                 card_id,
