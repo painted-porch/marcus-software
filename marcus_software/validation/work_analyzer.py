@@ -73,6 +73,20 @@ TEST_OUTPUT = 20_000
 _RESULT_LINE = re.compile(r"VALIDATION RESULT:\W*(PASS|FAIL)", re.IGNORECASE)
 #: A line that starts another criterion, so it ends the fault before it.
 _NEXT_CRITERION = re.compile(r"[#*\s]*(✅|criterion \d+\b|validation result)", re.I)
+#: The verdict some answers put after the criterion: "... - NOT MET".
+_VERDICT_AFTER = re.compile(
+    r"\s+-\s+\W*(not |fail|miss|violat|incomplete|partial).*$", re.IGNORECASE
+)
+#: A line that gives one of a fault's fields: plain, in bold, in a list, with a
+#: place in brackets before the colon, or the remedy under another name (#17).
+_FIELD = re.compile(
+    r"[\s>*_-]*(severity|evidence|quote|explanation|remediation|criterion"
+    r"|(?:suggested |recommended )?fix|recommendation)"
+    r"[\s*_]*(?:\([^)]*\))?[\s*_]*:[*_]*[ \t]*(.*)",
+    re.IGNORECASE,
+)
+#: What stands for a criterion where a card has only a description (#16).
+BY_DESCRIPTION = "The code does what the DESCRIPTION above asks for."
 #: A line of a quote that holds no code: a fence, or something left out.
 _NO_CODE = re.compile(r"`{3}\w*|\W*(\.\.\.|…)\W*")
 #: A file of tests, by the names pytest and the JavaScript runners go by.
@@ -936,10 +950,13 @@ class WorkAnalyzer:
         A long list is reviewed ``CRITERIA_PER_REVIEW`` at a time, in several
         questions at once.
         """
-        # Early pass: no specific criteria → LLM has nothing to check and
-        # will hallucinate issues.  Returning a canned PASS response avoids
-        # 98%-false-positive Mode B runs (see health report 2026-04-26).
+        # Without criteria the description is all there is to go by; what the
+        # model makes of it never sends work back (marcus_software.review).
+        # With neither, the model has nothing to check and would invent it
+        # (98% false alarms, health report of 2026-04-26).
         criteria = self._extract_criteria(task)
+        if not criteria and (task.description or "").strip():
+            criteria = [BY_DESCRIPTION]
         if not criteria:
             logger.info(
                 f"VALIDATION: task {task.id} has no acceptance criteria — "
@@ -1214,6 +1231,10 @@ not use STRUCTURAL for files that contain real code.""")
             Every fault found; passed only when every part passed.
         """
         parts = [self._parse_validation_response(answer) for answer in answers]
+        for answer, part in zip(answers, parts, strict=True):
+            if part.issues:
+                # On one line, since the verifier's log has a record to a line.
+                logger.warning("The model's answer, with its faults: %r", answer)
         return ValidationResult(
             passed=all(part.passed for part in parts),
             issues=[issue for part in parts for issue in part.issues],
@@ -1421,14 +1442,8 @@ not use STRUCTURAL for files that contain real code.""")
 
         # Extract issue title: strip "N. " number prefix, strip the
         # ``❌`` emoji, strip trailing " - " qualifier.
-        issue_text = first_line
-        if ". " in issue_text:
-            parts = issue_text.split(". ", 1)
-            if len(parts) > 1:
-                issue_text = parts[1]
-        issue_text = issue_text.replace("❌", "").strip()
-        if " - " in issue_text:
-            issue_text = issue_text.split(" - ")[0].strip()
+        issue_text = re.sub(r"^\W*\d+\. ", "", first_line).replace("❌", "").strip()
+        issue_text = _VERDICT_AFTER.sub("", issue_text)
 
         issue_data: dict[str, str] = {"issue": issue_text}
 
@@ -1459,8 +1474,6 @@ not use STRUCTURAL for files that contain real code.""")
             if not line:
                 continue
 
-            line_lower = line.lower()
-
             # 1) Markdown subheading section switcher.
             #    ``### Evidence``, ``### Remediation``, etc. become
             #    section markers that route following prose lines
@@ -1482,14 +1495,16 @@ not use STRUCTURAL for files that contain real code.""")
                 continue
 
             # 2) Inline ``Keyword: value`` form.
+            # In quoted code only capitals make a field: the code itself can
+            # have a line such as ``evidence: string``.
             matched_keyword: Optional[str] = None
-            for keyword in field_names:
-                if line_lower.startswith(keyword + ":"):
-                    matched_keyword = keyword
-                    break
+            match = _FIELD.match(line)
+            if match and (current_section != "quote" or match[1].isupper()):
+                name = match[1].lower()
+                matched_keyword = name if name in field_names else "remediation"
 
-            if matched_keyword:
-                value = line[len(matched_keyword) + 1 :].strip()
+            if match and matched_keyword:
+                value = match[2].strip()
                 if matched_keyword == "quote":
                     # Quoted code can go on over the next lines.
                     current_section = "quote"
@@ -1790,11 +1805,14 @@ not use STRUCTURAL for files that contain real code.""")
             "minor": ValidationSeverity.MINOR,
         }
         severity = severity_map.get(severity_str, ValidationSeverity.CRITICAL)
+        issue = issue_dict.get("issue", "Unknown issue")
 
         return ValidationIssue(
             severity=severity,
-            issue=issue_dict.get("issue", "Unknown issue"),
+            issue=issue,
             evidence=issue_dict.get("evidence", "No evidence provided"),
-            remediation=issue_dict.get("remediation", "No remediation provided"),
-            criterion=issue_dict.get("criterion", "Unknown criterion"),
+            # The answer's first line is the criterion; it asks for no other.
+            remediation=issue_dict.get("remediation")
+            or f"Change the code so that this holds: {issue}",
+            criterion=issue_dict.get("criterion") or issue,
         )

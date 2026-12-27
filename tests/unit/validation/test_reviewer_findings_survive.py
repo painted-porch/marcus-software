@@ -282,3 +282,85 @@ class TestTheVerdictComesLast:
             < prompt.index("❌ CRITERION N")
             < prompt.index("VALIDATION RESULT: PASS or FAIL")
         )
+
+
+class TestTheBuilderLearnsWhatToDo:
+    """A fault carries its rule and a remedy, however the model wrote them (#17)."""
+
+    ANSWER = (
+        "❌ CRITERION 2: an item has the field `completed`\n"
+        "   SEVERITY: CRITICAL\n"
+        "   EVIDENCE: src/store.js:10\n"
+        "   QUOTE: `return {\n"
+        "  status: 'pending',\n"
+        "};`\n"
+        "   EXPLANATION: the field is called status.\n"
+        "{remedy}"
+        "\nVALIDATION RESULT: FAIL"
+    )
+
+    @pytest.mark.parametrize(
+        "remedy",
+        [
+            "   REMEDIATION: Call it completed.\n",
+            "   **REMEDIATION:** Call it completed.\n",
+            "   - REMEDIATION (src/store.js:11): Call it completed.\n",
+            "   REMEDIATION:\n   Call it completed.\n",
+            "   SUGGESTED FIX: Call it completed.\n",
+        ],
+    )
+    def test_the_remedy_is_found(self, remedy: str) -> None:
+        """In bold, in a list, with a place, on the next line, by another name."""
+        [fault] = (
+            WorkAnalyzer(Mock())
+            ._read_answers([self.ANSWER.replace("{remedy}", remedy)])
+            .issues
+        )
+
+        assert fault.remediation == "Call it completed."
+
+    def test_without_a_remedy_the_rule_is_named(self) -> None:
+        """Not "No remediation provided", which tells a builder nothing."""
+        [fault] = (
+            WorkAnalyzer(Mock())
+            ._read_answers([self.ANSWER.replace("{remedy}", "")])
+            .issues
+        )
+
+        rule = "CRITERION 2: an item has the field `completed`"
+        assert (fault.criterion, rule in fault.remediation) == (rule, True)
+
+    def test_an_answer_with_a_fault_is_kept_in_the_log(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """On one line: the verifier's log holds one record to a line."""
+        WorkAnalyzer(Mock())._read_answers([self.ANSWER.replace("{remedy}", "")])
+
+        [kept] = [
+            r.getMessage() for r in caplog.records if "status: " in r.getMessage()
+        ]
+        assert "\n" not in kept
+
+    def test_quoted_code_is_not_taken_for_a_field(self) -> None:
+        """A quote can hold a line such as ``evidence: string``."""
+        quote = "   QUOTE: `type Fault = {\n  evidence: string\n  - fix: string\n}`\n"
+        answer = self.ANSWER.replace("{remedy}", "   REMEDIATION: Rename it.\n")
+        start, end = answer.index("   QUOTE"), answer.index("   EXPLANATION")
+
+        [fault] = (
+            WorkAnalyzer(Mock())
+            ._read_answers([answer[:start] + quote + answer[end:]])
+            .issues
+        )
+
+        assert "evidence: string" in fault.evidence
+        assert fault.remediation == "Rename it."
+
+    @pytest.mark.parametrize("number", ["", "3. "])
+    def test_a_rule_of_two_sentences_stays_whole(self, number: str) -> None:
+        """A list number in front goes; the first sentence does not."""
+        answer = f"{number}❌ CRITERION 1: It saves. Then it lists - at once.\n"
+
+        [fault] = WorkAnalyzer(Mock())._read_answers([answer]).issues
+
+        assert fault.issue == "CRITERION 1: It saves. Then it lists - at once."

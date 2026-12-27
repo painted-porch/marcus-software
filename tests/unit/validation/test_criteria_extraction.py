@@ -170,38 +170,29 @@ class TestExtractCriteria:
         assert "Real criterion" in result
 
 
-class TestValidateWithAIEmptyCriteria:
-    """_validate_with_ai auto-passes when criteria is empty (no LLM call)."""
+class TestACardWithoutCriteria:
+    """The model goes by the description, where there is one (#16)."""
 
     @pytest.fixture
     def analyzer(self) -> WorkAnalyzer:
         """WorkAnalyzer with mocked LLM."""
         return WorkAnalyzer(Mock())
 
-    def test_empty_criteria_auto_passes_without_llm_call(
-        self, analyzer: WorkAnalyzer
+    @pytest.mark.parametrize(("description", "asked"), [("Add a CLI.", 1), ("", 0)])
+    def test_it_is_asked_about_the_description(
+        self, analyzer: WorkAnalyzer, description: str, asked: int
     ) -> None:
-        """When criteria is empty, _validate_with_ai returns pass JSON immediately."""
+        """A card that says nothing at all leaves nothing to judge."""
         task = _make_task(completion_criteria=None, acceptance_criteria=[])
-        evidence = WorkEvidence(
-            source_files=[],
-            project_root="/tmp/test",  # nosec B108
-        )
+        task.description = description
+        evidence = WorkEvidence(source_files=[], project_root="/x")
+        analyzer._reviewer.ask.return_value = "VALIDATION RESULT: PASS"
 
-        # Patch LLM so any call would fail — auto-pass must NOT call it
-        analyzer._reviewer = Mock()
-        analyzer._reviewer.ask.side_effect = RuntimeError("LLM called")
+        answers = analyzer._validate_with_ai(task, evidence)
 
-        [response] = analyzer._validate_with_ai(task, evidence)
-
-        import json
-
-        parsed = json.loads(response)
-        assert parsed["passed"] is True, (
-            "_validate_with_ai must auto-pass when criteria is empty, "
-            "not call the LLM (which would hallucinate issues)"
-        )
-        assert parsed["issues"] == []
+        questions = [c.args[0] for c in analyzer._reviewer.ask.call_args_list]
+        assert (len(questions), analyzer._read_answers(answers).passed) == (asked, True)
+        assert all("1. The code does what the DESCRIPTION" in q for q in questions)
 
     def test_with_criteria_calls_llm(self, analyzer: WorkAnalyzer) -> None:
         """Non-empty criteria → LLM is called (normal path)."""
