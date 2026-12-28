@@ -75,7 +75,12 @@ The verifier therefore reads the name its card's type says, and uses only that c
 The kernel's handoff never overwrites a key the `verify` card already holds, so a builder cannot replace the commands that check its work.
 That holds only when the board's setup writes `verification_commands` on the `verify` card: if setup leaves them out, a builder's evidence carrying that key would fill it in through the handoff. The decomposer that sets up software boards ([#966](https://github.com/painted-porch/marcus/issues/966)) must always write them.
 The verifier checks the builder's commit out in a fresh, detached git worktree, so no builder's checkout is touched, and runs each command there.
-It first works out where the card's work starts, its **baseline**:
+
+A builder may report a commit hash that does not exist, because git showed it the first seven characters and it made up the rest.
+The verifier then checks the one commit its branch has gained since the card started whose hash starts with the same seven, and records what was reported as `reported` in its evidence.
+When there is no such commit, or more than one, the card is sent back, and the reason names the branch and its last commit, so the next builder can find the work.
+
+The verifier first works out where the card's work starts, its **baseline**:
 
 1. the launcher's record: before each card, the session script names the commit the session is on, `refs/marcus/start/<branch>/<chore>`, and the verifier takes the latest one the builder's commit descends from;
 2. without one, the kernel's `baseline_commit.<card>`, on a kernel that sends it;

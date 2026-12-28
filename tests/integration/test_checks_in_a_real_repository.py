@@ -416,3 +416,85 @@ class TestWhereTheWorkStarts:
         verdict = check_work(root, Plan("y", direct, None, (), branch="main"))
 
         assert (verdict.passed, verdict.baseline) == (True, None)
+
+
+class TestAHashWithAWrongEnd:
+    """A builder copied the start of its commit's hash and made up the rest (#19)."""
+
+    BRANCH = "marcus/builder"
+
+    @staticmethod
+    def _wrong_end(commit: str) -> str:
+        """Keep the seven characters git shows, and change all the others."""
+        return commit[:7] + "".join("0" if c != "0" else "1" for c in commit[7:])
+
+    def test_the_builders_own_commit_is_checked(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """The one commit on its branch that starts the same way is the work."""
+        root, baseline, head = repo
+        reported = self._wrong_end(head)
+
+        verdict = check_work(
+            root, Plan("y", reported, baseline, (CHECK,), branch=self.BRANCH)
+        )
+
+        assert (verdict.passed, verdict.commit, verdict.reported) == (
+            True,
+            head,
+            reported,
+        )
+
+    def test_another_branchs_commit_is_not_taken_for_it(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """The commit is another builder's: sent back, with this branch's last."""
+        root, baseline, head = repo
+        _git(root, "branch", "marcus/other", baseline)
+
+        verdict = check_work(
+            root,
+            Plan("y", self._wrong_end(head), baseline, (CHECK,), branch="marcus/other"),
+        )
+
+        assert (verdict.passed, baseline in verdict.reasons[0]) == (False, True)
+
+    def test_an_earlier_cards_commit_is_not_taken_for_it(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """A branch holds every card of a session: only this card's commits count."""
+        root, _, first = repo
+        _git(root, "update-ref", f"refs/marcus/start/{self.BRANCH}/2", first)
+        _git(root, "checkout", "-q", self.BRANCH)
+        _git(root, "commit", "-q", "--allow-empty", "-m", "second")
+
+        verdict = check_work(
+            root, Plan("y", self._wrong_end(first), None, (CHECK,), branch=self.BRANCH)
+        )
+
+        assert (verdict.passed, verdict.checks) == (False, ())
+
+    def test_the_reason_says_where_the_work_is(
+        self, repo: Tuple[Path, str, str]
+    ) -> None:
+        """Nothing starts that way: the next builder is told the branch and its last."""
+        root, baseline, head = repo
+
+        reason = check_work(
+            root, Plan("y", "f" * 40, baseline, (CHECK,), branch=self.BRANCH)
+        ).reasons[0]
+
+        assert (self.BRANCH in reason, head in reason) == (True, True)
+
+    @pytest.mark.parametrize("reported", ["abc", "HEAD~99", "--all", "zzzzzzzzzz"])
+    def test_only_a_hash_is_compared(
+        self, repo: Tuple[Path, str, str], reported: str
+    ) -> None:
+        """Fewer than seven characters, or no hash at all, is never matched."""
+        root, baseline, _ = repo
+
+        verdict = check_work(
+            root, Plan("y", reported, baseline, (CHECK,), branch=self.BRANCH)
+        )
+
+        assert (verdict.passed, verdict.checks) == (False, ())
