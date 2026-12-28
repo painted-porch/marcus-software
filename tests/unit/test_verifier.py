@@ -182,9 +182,13 @@ class FakeGit:
         self.checked_out: List[str] = []
         self.removed: List[Path] = []
         self.folders: Dict[str, Path] = {}
+        self.like: Dict[Tuple[str, str], str] = {}
 
     def resolve(self, repo: Path, ref: str) -> Optional[str]:
         return self.refs.get(ref)
+
+    def starts_like(self, repo: Path, reported: str, branch: str) -> Optional[str]:
+        return self.like.get((reported, branch))
 
     def is_ancestor(self, repo: Path, older: str, newer: str) -> bool:
         return (older, newer) in self.ancestors
@@ -275,6 +279,30 @@ class TestCheckWork:
             [],
             True,
         )
+
+    def test_the_evidence_says_what_the_builder_reported(self, tmp_path: Path) -> None:
+        """A commit found by the start of its hash is told apart from one named (#19)."""
+        git = FakeGit()
+        git.like = {("bad", "marcus/a"): HEAD}
+
+        verdict = check_work(
+            tmp_path,
+            Plan("y", "bad", BASE, ("pytest",), branch="marcus/a"),
+            git=git,
+            run=_runner({}),
+        )
+
+        assert (verdict.commit, verdict.to_evidence()["reported"]) == (HEAD, "bad")
+
+    def test_a_commit_that_exists_is_not_said_to_be_reported_wrong(
+        self, tmp_path: Path
+    ) -> None:
+        """The usual evidence is unchanged."""
+        verdict = check_work(
+            tmp_path, Plan("y", HEAD, BASE, ("pytest",)), git=FakeGit(), run=_runner({})
+        )
+
+        assert "reported" not in verdict.to_evidence()
 
     def test_no_commits_since_the_baseline_fails(self, tmp_path: Path) -> None:
         """The builder's commit is the claim's baseline: there is no work to pass."""

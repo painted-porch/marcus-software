@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import shutil
 import subprocess  # nosec B404 - the verifier runs git and the card's commands
 import sys
@@ -90,6 +91,10 @@ DEFECT_TYPE = "implementation_gap"
 #: Where the launcher names the commit each card starts from (marcus#971), as
 #: ``<branch>/<chore>`` under this.
 START_REFS = "refs/marcus/start"
+
+#: How much of a commit's hash git shows in its short form. A model that saw
+#: only this has been known to make up the rest (#19).
+SHORT_HASH = 7
 #: Where the launcher keeps files a session left uncommitted when its card
 #: ended (marcus#970): one commit per card, on the commit the session was at.
 LEFTOVER_REFS = "refs/marcus/leftover"
@@ -178,6 +183,9 @@ class Verdict:
         Why it did not pass; empty when it passed.
     review : Optional[Review]
         What the review of the code found; None when there was none.
+    reported : str
+        What the builder reported, when no such commit exists and the one
+        checked was found by the start of its hash (#19); empty otherwise.
     """
 
     passed: bool
@@ -186,6 +194,7 @@ class Verdict:
     checks: Tuple[CheckResult, ...]
     reasons: Tuple[str, ...]
     review: Optional[Review] = None
+    reported: str = ""
 
     def to_evidence(self) -> Dict[str, Any]:
         """Return the verdict as the close's evidence."""
@@ -193,6 +202,7 @@ class Verdict:
             "verdict": "passed" if self.passed else "rejected",
             "checks": [check.to_evidence() for check in self.checks],
             "commit": self.commit,
+            **({"reported": self.reported} if self.reported else {}),
             "baseline": self.baseline,
             "reasons": list(self.reasons),
             **({"review": self.review.to_evidence()} if self.review else {}),
@@ -288,6 +298,9 @@ class Git(Protocol):
     def resolve(self, repo: Path, ref: str) -> Optional[str]:
         """Return the commit id ``ref`` names, or None."""
 
+    def starts_like(self, repo: Path, reported: str, branch: str) -> Optional[str]:
+        """Return the card's one commit whose hash starts like ``reported``."""
+
     def is_ancestor(self, repo: Path, older: str, newer: str) -> bool:
         """Say whether ``older`` is an ancestor of ``newer``."""
 
@@ -327,6 +340,44 @@ class RealGit:
         done = self._git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
         out = done.stdout.strip()
         return out if done.returncode == 0 and out else None
+
+    def starts_like(self, repo: Path, reported: str, branch: str) -> Optional[str]:
+        """
+        Return the card's one commit whose hash starts like ``reported``.
+
+        A builder on a small model saw ``8d53e0e`` and reported a full hash
+        whose other 33 characters it had made up, and its good work was sent
+        back (#19). Only the commits its own branch has gained since the card
+        started are looked at, so no other card's work is taken for this one.
+
+        Parameters
+        ----------
+        repo : Path
+            The project's git repository.
+        reported : str
+            What the builder reported, which names no commit.
+        branch : str
+            The branch it named, or an empty string.
+
+        Returns
+        -------
+        Optional[str]
+            None when ``reported`` is no hash, when it named no branch the
+            repository has, and when no commit or more than one fits.
+        """
+        if not re.fullmatch(rf"[0-9a-f]{{{SHORT_HASH},}}", reported.lower()):
+            return None
+        tip = self.resolve(repo, f"refs/heads/{branch}") if branch else None
+        if tip is None:
+            return None
+        start = self.recorded_start(repo, tip, branch)
+        listed = self._git(repo, "rev-list", tip, "--not", MAIN, *filter(None, [start]))
+        found = [
+            commit
+            for commit in listed.stdout.split()
+            if commit.startswith(reported.lower()[:SHORT_HASH])
+        ]
+        return found[0] if len(found) == 1 else None
 
     def is_ancestor(self, repo: Path, older: str, newer: str) -> bool:
         """Say whether ``older`` is an ancestor of ``newer``."""
@@ -532,13 +583,38 @@ def check_work(
     git = git if git is not None else RealGit()
     commit = git.resolve(repo, plan.commit)
     if commit is None:
-        return Verdict(
-            False,
+        commit = git.starts_like(repo, plan.commit, plan.branch)
+        if commit is None:
+            tip = git.resolve(repo, f"refs/heads/{plan.branch}")
+            where_it_is = (
+                f"; the last commit on {plan.branch}, the branch the builder "
+                f"named, is {tip}"
+                if tip
+                else ""
+            )
+            return Verdict(
+                False,
+                plan.commit,
+                plan.baseline,
+                (),
+                (f"the repository has no commit {plan.commit!r}{where_it_is}",),
+            )
+        logger.warning(
+            "the builder reported %s, which does not exist; checking %s, the one "
+            "commit on %s that starts the same way",
             plan.commit,
-            plan.baseline,
-            (),
-            (f"the repository has no commit {plan.commit!r}",),
+            commit,
+            plan.branch,
         )
+        verdict = check_work(
+            repo,
+            replace(plan, commit=commit),
+            git=git,
+            run=run,
+            timeout=timeout,
+            reviewing=reviewing,
+        )
+        return replace(verdict, reported=plan.commit)
     baseline = git.recorded_start(repo, commit, plan.branch)
     if baseline is None and plan.baseline is not None:
         baseline = git.resolve(repo, plan.baseline) or plan.baseline
