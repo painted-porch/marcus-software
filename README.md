@@ -205,7 +205,7 @@ Every failure reaches the caller as `MarcusClientError`.
 
 ## Kernel release
 
-This repository runs against Marcus kernel release **`v0.4.2`** (kernel contract 2.2.4).
+This repository runs against Marcus kernel release **`v0.5.0`** (kernel contract 2.21.0).
 CI states it as `MARCUS_REF` in `.github/workflows/ci.yml`, checks that release out, starts a server from it and opens the door against it on every pull request.
 Move it on purpose, in its own pull request, with the door check passing.
 
@@ -232,10 +232,10 @@ This starts a private Marcus server with its language model off and every provid
 It needs a kernel checkout at the pinned release and a second interpreter that has the kernel's dependencies.
 
 ```bash
-git clone --branch v0.4.2 https://github.com/painted-porch/marcus.git ../marcus-v0.4.2
-python -m venv ../kernel-env && ../kernel-env/bin/pip install -e ../marcus-v0.4.2
+git clone --branch v0.5.0 https://github.com/painted-porch/marcus.git ../marcus-v0.5.0
+python -m venv ../kernel-env && ../kernel-env/bin/pip install -e ../marcus-v0.5.0
 
-MARCUS_CHECKOUT=../marcus-v0.4.2 \
+MARCUS_CHECKOUT=../marcus-v0.5.0 \
 MARCUS_KERNEL_PYTHON=../kernel-env/bin/python \
 .venv/bin/pytest -m integration
 ```
