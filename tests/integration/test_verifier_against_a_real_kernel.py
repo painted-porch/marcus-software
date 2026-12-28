@@ -372,6 +372,37 @@ def test_passing_work_is_on_main_when_the_check_closes(
     ) == ("passed", "already_landed" if before else "landed", True, 1)
 
 
+def test_a_hash_with_a_wrong_end_still_lands_the_builders_work(
+    running_kernel: kernel_server.ServerUnderTest, tmp_path: Path
+) -> None:
+    """The kernel holds a hash that names nothing; the work is found and lands (#19)."""
+    repo, _ = _make_repo(tmp_path)
+    project = _seed(running_kernel.url, "wrongend", repo, CHECK)
+    builder = _agent(running_kernel.url, "wrongend-builder", project)
+    builder.pull()
+    _git(repo, "checkout", "-q", "-B", "marcus/wrongend")
+    (repo / "parser.py").write_text("def parse(s):\n    return s.split(',')\n")
+    _git(repo, "add", "parser.py")
+    _git(repo, "commit", "-q", "-m", "parser")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    said = head[:7] + "".join("0" if c != "0" else "1" for c in head[7:])
+    builder.report(
+        "completed", "built", evidence={"commit": said, "branch": "marcus/wrongend"}
+    )
+
+    verifier_agent = _agent(running_kernel.url, "wrongend-v", project, role=ROLE)
+    outcome = Verifier(verifier_agent, repo).verify_one(max_asks=1)
+
+    evidence: Dict[str, Any] = outcome.to_json()["detail"] or {}
+    assert (
+        outcome.status,
+        evidence.get("commit"),
+        evidence.get("reported"),
+        _parser_on_main(repo),
+    ) == ("passed", head, said, True)
+
+
 def test_failed_work_the_kernel_did_not_merge_stays_off_main(
     running_kernel: kernel_server.ServerUnderTest, tmp_path: Path
 ) -> None:
