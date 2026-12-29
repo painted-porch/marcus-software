@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 
 from marcus_software import verifier
+from marcus_software.commands import CannotCheck
 from marcus_software.landing import Landing
 from marcus_software.review import Review
 from marcus_software.validation.validation_models import (
@@ -606,19 +607,19 @@ class BrokenCheckoutGit(FakeGit):
         raise RuntimeError("git worktree add failed: disk full")
 
 
-def test_a_checkout_that_fails_is_a_failed_verdict(tmp_path: Path) -> None:
-    """Nothing runs, nothing passes, and the reason is kept."""
+def test_a_checkout_that_fails_is_nobodys_verdict(tmp_path: Path) -> None:
+    """Nothing runs and nothing is judged: the commit is there, the disk is not."""
     run = _runner({})
 
-    verdict = check_work(
-        tmp_path, Plan("y", HEAD, BASE, ("pytest",)), git=BrokenCheckoutGit(), run=run
-    )
+    with pytest.raises(CannotCheck, match="disk full"):
+        check_work(
+            tmp_path,
+            Plan("y", HEAD, BASE, ("pytest",)),
+            git=BrokenCheckoutGit(),
+            run=run,
+        )
 
-    assert (verdict.passed, run.ran, "disk full" in verdict.reasons[0]) == (
-        False,
-        [],
-        True,
-    )
+    assert run.ran == []
 
 
 def _tools(agent: FakeAgent) -> List[str]:

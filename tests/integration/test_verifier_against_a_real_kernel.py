@@ -11,10 +11,11 @@ costs nothing: the server's model is off and the command is local.
 """
 
 import json
+import os
 import subprocess  # nosec B404 - the test's own git fixture
 from functools import partial
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Tuple
 
 import pytest
 from marcus_toolkit import server as kernel_server
@@ -318,6 +319,95 @@ def test_a_failed_product_check_sends_the_integration_card_back(
     assert (outcome.status, (rebuilt.get("task") or {}).get("id")) == (
         "rejected",
         "productfail-i",
+    )
+
+
+def _integrate(builder: Any, repo: Path, **evidence: Any) -> str:
+    """The builder closes the integration card, saying how the product starts."""
+    builder.pull()
+    _git(repo, "checkout", "-q", "marcus/builder")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "integrated")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    builder.report(
+        "completed",
+        "integrated",
+        evidence={"commit": head, "branch": "marcus/builder", **evidence},
+    )
+    return head
+
+
+@pytest.mark.parametrize(
+    ("name", "command", "status"),
+    [
+        ("starts", "python -c 'import parser; parser.parse(\"a\")'", "passed"),
+        ("breaks", "python -c 'import parser; parser.serve()'", "rejected"),
+    ],
+)
+def test_the_product_is_started_the_way_its_builder_says(
+    running_kernel: kernel_server.ServerUnderTest,
+    tmp_path: Path,
+    name: str,
+    command: str,
+    status: str,
+) -> None:
+    """marcus#980: the tests pass both times; only one product runs.
+
+    The command travels in the integration card's evidence, through the
+    kernel's handoff, to the check card.
+    """
+    repo, _ = _make_repo(tmp_path)
+    project = _seed_product(running_kernel.url, name, repo, CHECK)
+    builder = _agent(running_kernel.url, f"{name}-builder", project)
+    _build(builder, repo)
+    verifier = Verifier(
+        _agent(running_kernel.url, f"{name}-verifier", project, role=ROLE), repo
+    )
+    verifier.verify_one(max_asks=1)
+    _integrate(builder, repo, start_command=command)
+
+    outcome = verifier.verify_one(max_asks=1)
+
+    evidence: Dict[str, Any] = outcome.to_json()["detail"] or {}
+    assert (outcome.status, [c["command"] for c in evidence["checks"]]) == (
+        status,
+        [CHECK, command],
+    )
+
+
+def test_a_missing_program_is_a_persons_to_install(
+    running_kernel: kernel_server.ServerUnderTest, tmp_path: Path
+) -> None:
+    """marcus#980: the card is kept, a person is told, and the check then passes.
+
+    On a kernel before contract 2.23.0 no card can be kept for a person: the
+    run stops, and the card still goes back to nobody.
+    """
+    repo, _ = _make_repo(tmp_path)
+    tool = "marcus-test-tool"
+    project = _seed(running_kernel.url, "missing", repo, tool)
+    builder = _agent(running_kernel.url, "missing-builder", project)
+    _build(builder, repo)
+    agent = _agent(running_kernel.url, "missing-verifier", project, role=ROLE)
+    waits: List[float] = []
+
+    def person(seconds: float) -> None:
+        """Install the program while the verifier waits."""
+        waits.append(seconds)
+        program = Path(os.environ["PATH"].split(os.pathsep)[0]) / tool
+        program.write_text("#!/bin/sh\nexit 0\n")
+        program.chmod(0o755)
+
+    outcome = Verifier(agent, repo, sleep=person).verify_one(max_asks=1)
+
+    # The installed toolkit cannot list a server's tools: ask for no card at all.
+    asked = {"task_id": "none", "reason": "r", "operator_action": "a"}
+    reply = agent.board("request_task_park", {"agent_id": agent.agent_id, **asked})
+    can_park = reply.get("error") == "task_not_found"
+    offered = (builder.pull(max_asks=1).get("task") or {}).get("id")
+    # Z, the card that waits for this check, and never X, the builder's own.
+    assert (outcome.status, waits, offered) == (
+        ("passed", [300.0], "missing-z") if can_park else ("cannot_check", [], None)
     )
 
 
