@@ -27,6 +27,7 @@ It holds the frame the moved code has to fit (one module that talks to the kerne
 | The door against a real kernel server, model off | `tests/integration/test_door_against_a_real_kernel.py` |
 | The reader of a Claude Code session log, and the parsers it uses | `marcus_software/transcript_reader.py`, `marcus_software/worker_intent.py` |
 | The verifier, which claims "verify" and "verify-product" cards, passes good work and sends failed work back | `marcus_software/verifier.py` |
+| Starting the finished product | `marcus_software/product.py` |
 | The landing, which puts checked work on `main` | `marcus_software/landing.py` |
 | The review of a builder's code: it runs the tests that go with the card's files, and asks a model, through Claude Code, whether the code does what the card asks for. The verifier uses it when started with `--review` | `marcus_software/review.py`, `marcus_software/validation/` |
 | Running one shell command to its end, for the verifier and the review | `marcus_software/commands.py` |
@@ -65,6 +66,7 @@ It reads what to check from the `verify` card's `inputs`:
 | --- | --- | --- |
 | `verification_commands` | whoever set up the board | the commands to run, in order; never the builder's choice. An empty list means there is nothing to run: the verifier checks only that the card has a new commit, and lands it |
 | `commit`, or `branch` | the builder, through the kernel's handoff of its evidence | the work to check |
+| `start_command`, `readiness_probe`, `verifications` | the builder of an `integration` card, the same way | how the finished product is started; read on a `verify-product` card only (below) |
 | `baseline_commit.<implement card>` | the kernel, on contracts 2.8.0 to 2.14.0 | the commit the builder's claim started from; used only when the launcher recorded no start (below) |
 | `implement_card`, or the key for the card's type (below) | whoever set up the board | the id of the card it checks, so failed work can be sent back and that card's baseline is the one used; without it, the card named by the one baseline key |
 
@@ -105,6 +107,36 @@ It takes four kinds of check card, one for each kind of card a builder works on:
 | `verify-design` | `design` | `design_card` |
 
 Every one of them lands the card it checks, so documentation and design cards have a check too, usually with no command ([#969](https://github.com/painted-porch/marcus/issues/969)).
+
+### The finished product is started
+
+The check of an `integration` card is the only one that sees the whole product ([#980](https://github.com/painted-porch/marcus/issues/980)).
+After the commands on the card, the verifier starts the product itself, the way the builder's evidence says:
+
+| Evidence | What it is |
+| --- | --- |
+| `start_command` | a command that ends by itself, such as `node src/main.js --help`; it passes when it exits 0 within 5 minutes |
+| `start_command` with `readiness_probe` | a program that keeps running, such as `npm start`, and a command that succeeds once it answers, such as `curl -f http://localhost:3000`; it passes when the probe succeeds within 60 seconds, and the program is then stopped |
+| `verifications` | more of the same: a list of `{"command": ..., "readiness_probe": ...}` |
+
+These only add to the commands written on the card at setup, which always run, so an easy command buys nothing.
+They run in the clean checkout of the builder's commit, with the packages its builder installed; a command that names a folder of the project by its path is sent back, because it would start what is in that folder.
+A builder that names none is not refused, and the close then says that nobody but the builder has started the product.
+
+### When the machine is at fault
+
+Some checks cannot be made, whatever the work is like:
+
+- a program that a command on the card names is not installed;
+- the commit cannot be checked out;
+- another program already answers the product's probe, often a server that a builder left running;
+- the work passes, but `main` cannot be moved.
+
+Nothing is sent back then, because no builder can put it right.
+The verifier parks its card with `request_task_park` (kernel contract 2.23.0): a comment on the card tells a person what is wrong and what to do, and the verifier tries again every five minutes.
+On an older kernel it writes the reason in the card's progress and stops with `cannot_check` or `cannot_land`.
+
+### Failed work goes back
 
 When a check fails, the verifier sends the work back while it still holds its own card ([#965](https://github.com/painted-porch/marcus/issues/965)).
 The order matters: closing a card releases its holder, and the kernel refuses a redo from an agent holding nothing.
@@ -156,7 +188,7 @@ The close's `landing.status` says what happened:
 | `already_landed` | `main` had it; a kernel older than contract 2.13.0 ([#969](https://github.com/painted-porch/marcus/issues/969)) also merges a builder's work when its card closes, before it is checked |
 | `no_changes` | the card changed nothing that `main` lacks |
 
-If the work passes but `main` cannot be moved, the card is not closed, its progress says why, and the verifier stops with `cannot_land`.
+If the work passes but `main` cannot be moved, the card is not closed, and the verifier waits for a person (above).
 Uncommitted files in the way of a landing are moved to `.git/marcus-set-aside/`, and `landing.set_aside` names the folder.
 A rejected attempt is remembered under `refs/marcus/rejected/`, so the fix that follows brings that attempt's other files with it.
 

@@ -46,13 +46,27 @@ import shutil
 import subprocess  # nosec B404 - the verifier runs git and the card's commands
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
-from marcus_software.commands import CheckResult, Runner, run_command
-from marcus_software.landing import LANDING_SUBJECT, MAIN, GitLanding, Lander
+from marcus_software.commands import (
+    CannotCheck,
+    CheckResult,
+    Runner,
+    missing_program,
+    run_command,
+)
+from marcus_software.landing import (
+    LANDING_SUBJECT,
+    MAIN,
+    GitLanding,
+    Lander,
+    Landing,
+)
+from marcus_software.product import Start, Starter, start_product, starts_in
 from marcus_software.review import CodeReview, Review, Reviewing
 from marcus_software.validation.claude_code import REVIEW_MODEL, ClaudeCode
 
@@ -86,6 +100,11 @@ ASKED_FOR_KEY = "checked_card"
 BASELINE_PREFIX = "baseline_commit."
 #: Seconds one command may run.
 COMMAND_TIMEOUT = 900.0
+#: Seconds between two tries of a check that waits for a person, when the board
+#: does not say.
+PARKED_SECONDS = 300.0
+#: What the board answers when the card is no longer this agent's to park.
+LOST_CLAIM = ("not_task_holder", "task_not_held", "task_not_found")
 #: The defect kind a failed check reports with the redo.
 DEFECT_TYPE = "implementation_gap"
 #: Where the launcher names the commit each card starts from (marcus#971), as
@@ -153,6 +172,9 @@ class Plan:
     asked_for : Optional[Dict[str, Any]]
         What that card asks for, when setup wrote it here: its work can then
         be reviewed (marcus#975).
+    starts : Tuple[Start, ...]
+        How the builder says its product is started; only on the check of an
+        integration card (marcus#980).
     """
 
     card_id: str
@@ -162,6 +184,7 @@ class Plan:
     branch: str = ""
     checked: str = ""
     asked_for: Optional[Dict[str, Any]] = None
+    starts: Tuple[Start, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -275,6 +298,15 @@ def plan_for(task: Dict[str, Any]) -> Plan:
                 f"the {name} {ref!r} would be read by git as an option",
                 fault="builder" if name == "commit" else "setup",
             )
+    try:
+        starts = (
+            starts_in(inputs) if task.get("task_type") == VERIFY_PRODUCT_TYPE else ()
+        )
+    except ValueError as error:
+        raise PlanError(
+            f"the evidence does not say how the product is started: {error}",
+            fault="builder",
+        ) from error
     # Only an implement card's work is reviewed. The handoff carries this key
     # down to the cards after it as well, so another check can hold one that is
     # not its own; a verify card's was written on it at setup and stays.
@@ -289,6 +321,7 @@ def plan_for(task: Dict[str, Any]) -> Plan:
         branch.strip() if isinstance(branch, str) else "",
         implement_card_of(task) or "",
         asked_for if isinstance(asked_for, dict) else None,
+        starts,
     )
 
 
@@ -544,6 +577,40 @@ def lend_packages(where: Path, builder: Optional[Path]) -> None:
     packages.symlink_to((builder / "node_modules").resolve(), target_is_directory=True)
 
 
+def _named_folder(
+    starts: Sequence[Start], repo: Path, builder: Optional[Path]
+) -> Optional[str]:
+    """
+    Say when a start command goes to a folder of the project's by its path.
+
+    It would start what is in that folder and not the commit that is checked.
+    Builders do this: one wrote ``cd <its folder> && npm test`` (the 0.4.2 run).
+
+    Parameters
+    ----------
+    starts : Sequence[Start]
+        How the product is started.
+    repo : Path
+        The project's git repository.
+    builder : Optional[Path]
+        The builder's own folder, when it is known.
+
+    Returns
+    -------
+    Optional[str]
+        The reason to send the work back, or None.
+    """
+    for one in starts:
+        for folder in (repo, *([builder] if builder is not None else [])):
+            if str(folder) in f"{one.command} {one.probe}":
+                return (
+                    f"{one.command!r} names the folder {folder}. The product is "
+                    "started in a clean checkout of your commit, so write the "
+                    "command as it is typed at the top of the project"
+                )
+    return None
+
+
 def check_work(
     repo: Path,
     plan: Plan,
@@ -552,6 +619,7 @@ def check_work(
     run: Runner = run_command,
     timeout: float = COMMAND_TIMEOUT,
     reviewing: Optional[Reviewing] = None,
+    start: Starter = start_product,
 ) -> Verdict:
     """
     Check one card's work: the builder's commit, then every command at it.
@@ -570,6 +638,8 @@ def check_work(
         Seconds each command may run.
     reviewing : Optional[Reviewing]
         What reviews the code, once every command has passed; none by default.
+    start : Starter
+        How the product is started; tests pass a stand-in.
 
     Returns
     -------
@@ -579,6 +649,13 @@ def check_work(
         back. Its baseline is that start:
         the launcher's record of it, else the kernel's (on a kernel that
         still sends one), else where the work left ``main``.
+
+    Raises
+    ------
+    CannotCheck
+        When the machine keeps the check from being made: the commit cannot be
+        checked out, a program that setup's command names is not installed, or
+        another program answers in the product's place.
     """
     git = git if git is not None else RealGit()
     commit = git.resolve(repo, plan.commit)
@@ -613,6 +690,7 @@ def check_work(
             run=run,
             timeout=timeout,
             reviewing=reviewing,
+            start=start,
         )
         return replace(verdict, reported=plan.commit)
     baseline = git.recorded_start(repo, commit, plan.branch)
@@ -641,19 +719,29 @@ def check_work(
     try:
         try:
             git.add_worktree(repo, where, commit)
-        except Exception as error:  # noqa: BLE001 - a failed checkout is a verdict
-            return Verdict(
-                False,
-                commit,
-                baseline,
-                (),
-                (f"could not check {commit} out: {error}",),
-            )
+        except Exception as error:  # noqa: BLE001 - the commit exists, so not its fault
+            raise CannotCheck(
+                f"could not check {commit} out: {error}",
+                f"Look at the disk and the permissions of {where.parent} and of "
+                f"{repo} on the verifier's machine.",
+            ) from error
         for command in plan.commands:
             checks.append(run(command, where, timeout))
-        failed = tuple(
-            f"{c.command!r} exited {c.exit_code}" for c in checks if c.exit_code != 0
-        )
+            missing = missing_program(checks[-1])
+            if missing is not None:
+                raise CannotCheck(
+                    f"the check command {command!r} needs {missing!r}, which is "
+                    "not installed on the verifier's machine",
+                    f"Install {missing!r} there, or correct the commands of the "
+                    "run's verification settings.",
+                )
+        outside = _named_folder(plan.starts, repo, git.folder_of(repo, plan.branch))
+        if plan.starts and outside is None:
+            lend_packages(where, git.folder_of(repo, plan.branch))
+            checks.extend(start(one, where) for one in plan.starts)
+        failed = tuple(c.reason for c in checks if c.exit_code != 0)
+        if outside is not None:
+            failed += (outside,)
         review: Optional[Review] = None
         if reviewing is not None and plan.asked_for is not None and not failed:
             lend_packages(where, git.folder_of(repo, plan.branch))
@@ -750,8 +838,10 @@ class Outcome:
     status : str
         ``passed``; ``rejected`` (sent back for redo); ``declined`` (could
         not be verified); ``cannot_send_back``; ``cannot_land`` (passed, but
-        could not be put on ``main``); ``not_a_verify_card``;
-        ``retry``, ``drained``, ``error`` or ``holding``.
+        could not be put on ``main``) and ``cannot_check``, both on a board
+        that cannot hold a card for a person; ``claim_lost``;
+        ``not_a_verify_card``; ``retry``, ``drained``, ``error`` or
+        ``holding``.
     card_id : Optional[str]
         The card it concerned, if any.
     detail : Any
@@ -771,7 +861,14 @@ class Outcome:
 
 
 #: The outcomes after which ``run`` stops.
-STOPPING = ("drained", "error", "not_a_verify_card", "holding", "cannot_land")
+STOPPING = (
+    "drained",
+    "error",
+    "not_a_verify_card",
+    "holding",
+    "cannot_land",
+    "cannot_check",
+)
 
 
 def _said(review: Review) -> str:
@@ -784,6 +881,16 @@ def _said(review: Review) -> str:
             f"evidence; it does not decide, because {review.why}."
         )
     return "The review found no fault."
+
+
+def _cannot_land(verdict: Verdict, landing: Landing) -> CannotCheck:
+    """Say that checked work could not be put on ``main``."""
+    return CannotCheck(
+        f"the checks passed at {verdict.commit}, but the work could not be put on "
+        f"{MAIN}: {landing.detail}",
+        "Look at the project's repository on the verifier's machine; the reason "
+        "says what git refused.",
+    )
 
 
 class Verifier:
@@ -803,6 +910,8 @@ class Verifier:
     take_costs : Callable[[], List[Dict[str, Any]]]
         Hands over what the check spent on models, for the board's ledger;
         nothing by default, since a check without a review spends nothing.
+    sleep : Callable[[float], None]
+        How it waits for a person; tests pass a stand-in.
     """
 
     def __init__(
@@ -812,8 +921,10 @@ class Verifier:
         check: Callable[[Path, Plan], Verdict] = check_work,
         lander: Optional[Lander] = None,
         take_costs: Callable[[], List[Dict[str, Any]]] = list,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.agent = agent
+        self.sleep = sleep
         self.take_costs = take_costs
         self.repo = repo
         self.check = check
@@ -863,7 +974,14 @@ class Verifier:
             return self._decline(
                 card_id, f"The card cannot be verified as it was set up: {error}"
             )
-        verdict = self.check(self.repo, plan)
+        while True:
+            try:
+                verdict = self.check(self.repo, plan)
+                break
+            except CannotCheck as problem:
+                stopped = self._wait_for_a_person(card_id, problem)
+                if stopped is not None:
+                    return stopped
         self._report_costs(card_id)
         card = implement_card_of(task) or str(card_id)
         if not verdict.passed:
@@ -887,6 +1005,18 @@ class Verifier:
         # Before the close, never after: the close opens the cards that build
         # on this work, and they start from main (marcus#968).
         landing = self.lander.land(card, verdict.baseline, verdict.commit)
+        while landing.status == "failed":
+            stopped = self._wait_for_a_person(card_id, _cannot_land(verdict, landing))
+            if stopped is not None:
+                if stopped.status == "cannot_check":
+                    evidence = {
+                        **verdict.to_evidence(),
+                        "landing": landing.to_evidence(),
+                    }
+                    evidence["why"] = landing.detail
+                    return Outcome("cannot_land", card_id, evidence)
+                return stopped
+            landing = self.lander.land(card, verdict.baseline, verdict.commit)
         evidence = {**verdict.to_evidence(), "landing": landing.to_evidence()}
         if landing.status == "conflict":
             self.lander.remember_rejected(card, verdict.baseline, verdict.commit)
@@ -901,18 +1031,14 @@ class Verifier:
                 ],
                 evidence,
             )
-        if not landing.ok:
-            # Not the builder's doing, so nothing is sent back, and the card
-            # is not closed: a close would say the work is on main.
-            self.agent.report(
-                "in_progress",
-                f"The checks passed at {verdict.commit}, but the work could not "
-                f"be put on main: {landing.detail}",
-                progress=90,
-            )
-            return Outcome("cannot_land", card_id, {**evidence, "why": landing.detail})
+        started = ""
         if task.get("task_type") == VERIFY_PRODUCT_TYPE:
             evidence["probes"] = evidence["checks"]
+            if not plan.starts:
+                started = (
+                    " Nobody but its builder has started the product: the "
+                    "integration card's evidence names no start_command."
+                )
         ran = (
             f"Passed {len(verdict.checks)} checks at"
             if verdict.checks
@@ -922,12 +1048,64 @@ class Verifier:
         reply = self.agent.report(
             "completed",
             f"{ran} {verdict.commit}; {landing.status.replace('_', ' ')} on main."
-            f"{reviewed}",
+            f"{started}{reviewed}",
             evidence=evidence,
         )
         if reply.get("success") is False:
             return Outcome("error", card_id, reply)
         return Outcome("passed", card_id, evidence)
+
+    def _wait_for_a_person(
+        self, card_id: Optional[str], problem: CannotCheck
+    ) -> Optional[Outcome]:
+        """
+        Keep the card while a person puts right what stops the check.
+
+        It is neither sent back nor closed: the work is not at fault, and a
+        close would say that it is on ``main``.
+
+        Parameters
+        ----------
+        card_id : Optional[str]
+            The held check card.
+        problem : CannotCheck
+            What is wrong, and what the person has to do.
+
+        Returns
+        -------
+        Optional[Outcome]
+            None when it is time to try again. ``claim_lost`` when the card is
+            no longer this agent's. ``cannot_check`` from a board that cannot
+            hold a card for a person (before contract 2.23.0): the card's
+            progress says why, and the run stops as it did before.
+        """
+        reply = self.agent.board(
+            "request_task_park",
+            {
+                "agent_id": self.agent.agent_id,
+                "task_id": card_id,
+                "reason": problem.reason,
+                "operator_action": problem.operator_action,
+            },
+        )
+        if reply.get("status") == "parked":
+            logger.warning(
+                "WAITING FOR A PERSON on %s: %s. %s",
+                card_id,
+                problem.reason,
+                problem.operator_action,
+            )
+            self.sleep(float(reply.get("retry_after_seconds") or PARKED_SECONDS))
+            return None
+        if reply.get("error") in LOST_CLAIM:
+            self._forget_hold()
+            return Outcome("claim_lost", card_id, problem.reason)
+        self.agent.report(
+            "in_progress",
+            f"A person has to act: {problem.reason}. {problem.operator_action}",
+            progress=90,
+        )
+        return Outcome("cannot_check", card_id, problem.reason)
 
     def _report_costs(self, card_id: Optional[str]) -> None:
         """
