@@ -19,7 +19,8 @@ from marcus_software.verifier import (
     check_work,
     plan_for,
 )
-from tests.unit.test_verifier import (
+
+from .test_verifier import (
     ASSIGNED,
     HEAD,
     PRODUCT,
@@ -176,6 +177,21 @@ class TestWhoseFaultItIs:
                 True,
             ),
             ("npm test", "sh: no-such-tool: command not found", False),
+            (
+                "npm run no-such-tool",
+                "sh: no-such-tool: command not found",
+                False,
+            ),
+            (
+                "if [ -f x ]; then A=1 no-such-tool; fi",
+                "/bin/sh: no-such-tool: command not found",
+                True,
+            ),
+            (
+                "cat < no-such-tool",
+                "sh: no-such-tool: command not found",
+                False,
+            ),
             ("./run.sh", "/bin/sh: ./run.sh: No such file or directory", False),
         ],
     )

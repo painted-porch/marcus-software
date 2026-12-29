@@ -214,14 +214,13 @@ def _until_it_answers(start: Start, cwd: Path) -> CheckResult:
             process.wait()
         printed.seek(0)
         output = printed.read().decode(errors="replace")
+    if code not in (None, 0):
+        when = "while it was asked" if answered else f"before {start.probe!r} succeeded"
+        return result(
+            code or 1, f"{start.command!r} stopped (exit {code}) {when}", output
+        )
     if answered:
         return result(0, "", output)
-    if code not in (None, 0):
-        return result(
-            code or 1,
-            f"{start.command!r} stopped (exit {code}) before {start.probe!r} succeeded",
-            output,
-        )
     return result(
         1,
         f"{start.probe!r} did not succeed within {READY_SECONDS:g} s of "

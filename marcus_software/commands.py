@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess  # nosec B404 - the commands a card names, and its own tests
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Set
 
 #: Characters of a command's output kept in the evidence.
 OUTPUT_TAIL = 2000
@@ -29,6 +30,11 @@ _NOT_FOUND = re.compile(
     r"^(?:\S*sh|env): (?:line \d+: |\d+: )?(\S+): "
     r"(?:command not found|not found|No such file or directory)\s*$",
     re.MULTILINE,
+)
+
+#: The shell's own words after which a program is named.
+_BEFORE_A_PROGRAM = frozenset(
+    "! { if then elif else while until do time exec command env".split()
 )
 
 
@@ -105,11 +111,49 @@ class CheckResult:
         }
 
 
+def programs_in(command: str) -> Set[str]:
+    """
+    Return the programs that a shell command line runs itself.
+
+    A word counts where the shell expects a program: at the start, after ``;``,
+    ``&&``, ``|`` and the like, and after words such as ``then``. In ``npm run
+    lint`` that is ``npm``; ``lint`` belongs to the project (Codex P2 on #22).
+
+    Parameters
+    ----------
+    command : str
+        The command line.
+
+    Returns
+    -------
+    Set[str]
+        Their names as written; empty when the line cannot be read.
+    """
+    words = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=True)
+    words.whitespace_split = True
+    programs: Set[str] = set()
+    expected, a_file = True, False
+    try:
+        for word in words:
+            if a_file:
+                a_file = False
+            elif set(word) <= set("();<>|&"):
+                a_file = "<" in word or ">" in word
+                expected = expected or not a_file
+            elif expected and word not in _BEFORE_A_PROGRAM:
+                if not re.match(r"[A-Za-z_]\w*=", word):
+                    programs.add(word)
+                    expected = False
+    except ValueError:
+        return set()
+    return programs
+
+
 def missing_program(result: CheckResult) -> Optional[str]:
     """
     Return the program a command names and this machine does not have.
 
-    Only a program written in the command itself counts. When ``npm test``
+    Only a program that the command itself runs counts. When ``npm test``
     fails because the project's own script calls one that is not there, that is
     the project's fault.
 
@@ -125,7 +169,7 @@ def missing_program(result: CheckResult) -> Optional[str]:
     """
     if result.exit_code != NO_PROGRAM:
         return None
-    named = set(re.findall(r"[^\s;|&()<>'\"`]+", result.command))
+    named = programs_in(result.command)
     for program in _NOT_FOUND.findall(result.output_tail):
         gone = (
             not Path(program).exists()

@@ -71,6 +71,17 @@ def test_a_server_that_stops_says_so_with_what_it_printed(
     )
 
 
+def test_a_server_that_crashes_while_it_is_asked_fails(tmp_path: Path) -> None:
+    """Codex P2 on #22: it answered, and had stopped with an error by then."""
+    start = Start(
+        "touch ready; sleep 0.3; exit 3", "sleep 0.15; test -f ready && sleep 0.5"
+    )
+
+    done = start_product(start, tmp_path)
+
+    assert (done.exit_code, "exit 3" in done.reason) == (3, True)
+
+
 def test_a_server_that_never_answers_fails_in_time(
     tmp_path: Path, port: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
