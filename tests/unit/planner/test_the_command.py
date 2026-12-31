@@ -91,6 +91,9 @@ def test_a_failure_says_why_and_what_it_cost(
         ["--name", "a", " "],
         ["--name", "a", "--options", "[]", "Build"],
         ["--name", "a", "@/nowhere"],
+        ["--name", "a", "--options", '{"complexity": "huge"}', "Build"],
+        ["--name", "a", "--options", '{"deployment": "moon"}', "Build"],
+        ["--name", "a", "--options", '{"decomposer": "magic"}', "Build"],
     ],
 )
 def test_a_wrong_call_is_refused_before_anything(

@@ -59,8 +59,8 @@ Worked example, from the logs of a real run on 2026-12-19 (three workers, six se
 
 The planner turns a sentence or a page about a product into the cards that agents build it from.
 It came out of the Marcus server (kernel issue [#992](https://github.com/painted-porch/marcus/issues/992)) and is a client like any other now.
-**It needs a kernel of contract 4.3.0 or later, which no release has yet**; Marcus 0.5.1 refuses its cards, after the model has been asked.
-Until the kernel's own copy is deleted, both exist.
+**It needs a kernel of contract 5.0.0 or later, which no release has yet.**
+It asks the server which one it has before it asks a model, and stops when that is too old.
 
 Make a project:
 
@@ -327,8 +327,8 @@ MARCUS_KERNEL_PYTHON=../kernel-env/bin/python \
 .venv/bin/pytest -m integration
 ```
 
-Expected: 119 passed, 5 skipped.
-The five are the planner's, and run on a kernel of contract 4.3.0 or later.
+Expected: 120 passed, 5 skipped.
+The five are the planner's, and run on a kernel of contract 5.0.0 or later.
 Without the two variables the tests are skipped on your machine and fail in CI, where a skipped live check would look like a passed one.
 
 ## Glossary

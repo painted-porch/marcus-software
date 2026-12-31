@@ -5,8 +5,8 @@ The planner runs whole, on a model whose answers are fixed, so this costs
 nothing. The server is the one from ``conftest.py``. Its board, history and
 costs are then read as an agent would read them.
 
-The planner files its designs under its own name, which Marcus takes from
-kernel contract 4.3.0 on. On an older kernel these tests are skipped.
+The planner needs kernel contract 5.0.0. On an older kernel these tests are
+skipped, but for the one of what it says there.
 """
 
 import json
@@ -66,12 +66,12 @@ def plan(
     capsys: Any,
 ) -> Any:
     """Run the command, as a user would, and return its project."""
-    if _contract() < (4, 3, 0):
-        pytest.skip("this kernel does not take an artifact's author (contract 4.3.0)")
     a_model.install(monkeypatch)
     monkeypatch.setattr(costs, "_calls", costs.Calls())
 
     def run(*target: str, **options: Any) -> _Project:
+        if _contract() < (5, 0, 0):
+            pytest.skip("the planner needs kernel contract 5.0.0")
         root = tmp_path / "work"
         capsys.readouterr()
         status = command.main(
@@ -141,3 +141,27 @@ def test_what_the_planning_cost_is_on_record(
     calls = spent["totals"]["events"]
     assert calls > 5 and spent["totals"]["total_tokens"] == calls * 110
     assert kernel_server.model_calls_in_log(running_kernel.log_path) == 0
+
+
+def test_an_older_kernel_is_told_apart_before_a_model_is_asked(
+    running_kernel: kernel_server.ServerUnderTest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: Any,
+) -> None:
+    """It says no version. Any kernel does for this: the version is taken away."""
+    asked = a_model.install(monkeypatch)
+    call = Board.call
+
+    def without_version(self: Board, name: str, arguments: Any = None) -> Any:
+        reply = call(self, name, arguments)
+        return {k: v for k, v in reply.items() if k != "contract_version"}
+
+    monkeypatch.setattr(Board, "call", without_version)
+    status = command.main(
+        ["--url", running_kernel.url, "--name", "x", "--project-root", str(tmp_path)]
+        + [a_model.DESCRIPTION]
+    )
+
+    assert (status, asked) == (1, [])
+    assert "Update Marcus" in json.loads(capsys.readouterr().out)["error"]

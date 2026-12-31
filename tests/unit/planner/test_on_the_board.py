@@ -60,6 +60,7 @@ class _Marcus:
     def __init__(self, **answers: Any) -> None:
         self.calls: List[Tuple[str, Dict[str, Any]]] = []
         self.answers = {
+            "ping": {"success": True, "contract_version": "5.0.0"},
             "create_project": {"success": True, "project_id": "p-1", "task_ids": []},
             "create_tasks": {"success": True, "tasks": []},
             "get_project_status": {
@@ -104,6 +105,38 @@ def test_the_cards_go_with_the_options_they_came_with() -> None:
         "p-1",
         "feature_based",
     )
+
+
+def test_marcus_hears_which_way_the_cards_were_planned() -> None:
+    """Not the way that was asked for: that one can fall back."""
+    marcus = _Marcus()
+
+    _make(marcus, decomposer="contract_first")
+
+    assert marcus.asked("create_project")["options"]["decomposer"] == "feature_based"
+
+
+@pytest.mark.parametrize("version", ["4.3.0", None])
+@pytest.mark.parametrize("task", [make_project, add_to_project])
+def test_a_marcus_that_is_too_old_is_no_reason_to_ask_a_model(
+    version: Any, task: Any
+) -> None:
+    """It would refuse the cards once they were paid for."""
+    said = {"success": True, **({"contract_version": version} if version else {})}
+    marcus, planner = _Marcus(ping=said), _Planner()
+
+    with pytest.raises(NotOnTheBoard, match="5.0.0.*(4.3.0|older)"):
+        task(marcus, planner, "Build it", "Cards", "/work")
+
+    assert (planner.asked, [tool for tool, _ in marcus.calls]) == ({}, ["ping"])
+
+
+@pytest.mark.parametrize("version", ["5.0.0", "5.12.1", "6.0.0"])
+def test_a_newer_marcus_is_fine(version: str) -> None:
+    """What it takes from a planner is only ever added to."""
+    marcus = _Marcus(ping={"success": True, "contract_version": version})
+
+    assert _make(marcus)["success"] is True
 
 
 def test_a_design_is_filed_on_its_own_card() -> None:
@@ -210,7 +243,7 @@ def test_a_refusal_is_told_in_marcuss_words(error: Any) -> None:
     with pytest.raises(NotOnTheBoard, match="refused the cards: no room"):
         _make(marcus)
 
-    assert [tool for tool, _ in marcus.calls] == ["create_project"]
+    assert [tool for tool, _ in marcus.calls] == ["ping", "create_project"]
 
 
 def test_an_unknown_project_is_no_reason_to_ask_a_model() -> None:
