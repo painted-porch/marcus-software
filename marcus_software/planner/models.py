@@ -57,3 +57,6 @@ class Task:
     acceptance_criteria: List[str] = field(default_factory=list)
     task_type: str = DEFAULT_TASK_TYPE
     inputs: Dict[str, Any] = field(default_factory=dict)
+    #: The cards whose finished work this one calls, by id. They are among its
+    #: ``dependencies`` too; a link that is only guessed gives way to them.
+    uses: List[str] = field(default_factory=list)

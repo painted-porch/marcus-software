@@ -115,8 +115,13 @@ async def test_a_feature_that_uses_nothing_can_start_at_once(
         [{"feature": CLI, "uses": "all of them", "acceptance_criteria": 3}],
         [{"feature": CLI, "uses": ["No such card"]}],
         [CLI],
+        [{"feature": [CLI], "uses": []}],
+        [{"feature": {"name": CLI}, "uses": []}],
     ],
-    ids=["down", "no list", "none", "other", "no lists", "unknown card", "no object"],
+    ids=[
+        *("down", "no list", "none", "other", "no lists", "unknown card"),
+        *("no object", "a list for a name", "an object for a name"),
+    ],
 )
 async def test_when_that_is_not_known_it_waits_for_every_builder(
     tmp_path: Path, model: _Model, fits: Any
@@ -160,3 +165,26 @@ async def test_every_card_can_still_be_reached(
             del left[name]
 
     assert left == {}
+
+
+@pytest.mark.parametrize("feature", ["responsive design", "database setup"])
+async def test_a_name_that_sounds_early_does_not_turn_the_order_round(
+    tmp_path: Path, model: _Model, feature: str
+) -> None:
+    """Later steps guess an order from names: building waits for a design.
+
+    So the parts waited for the card that uses them, and the circle was broken
+    at the wrong end.
+    """
+    model.missing = [feature]
+    model.fits = [{"feature": feature, "uses": ["Implement Card board"]}]
+
+    cards = await _plan(tmp_path, "feature_based")
+
+    name = f"Implement {feature.title()}"
+    assert "Implement Card board" in cards[name]["depends_on"]
+    waits, seen = ["Implement Card board"], set()
+    while waits:
+        seen.add(card := waits.pop())
+        waits += [n for n in cards[card].get("depends_on", []) if n not in seen]
+    assert name not in seen

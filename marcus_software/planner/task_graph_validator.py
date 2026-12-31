@@ -18,6 +18,36 @@ from marcus_software.planner.models import Task
 logger = logging.getLogger(__name__)
 
 
+def keep_what_is_used_first(tasks: List[Task]) -> None:
+    """
+    Drop the links that make a card's parts wait for the card.
+
+    Several steps guess an order from names: building waits for a design, so
+    "Implement Responsive Design" came before the screens it uses. That is a
+    circle, and breaking it anywhere could drop the link that is known to be
+    right (Codex on painted-porch/marcus-software#27).
+
+    Parameters
+    ----------
+    tasks : List[Task]
+        The planner's cards, edited in place.
+    """
+    by_id = {task.id: task for task in tasks}
+    for task in tasks:
+        waiting, seen = [used for used in task.uses if used in by_id], set()
+        while waiting:
+            part = by_id[waiting.pop()]
+            if part.id in seen:
+                continue
+            seen.add(part.id)
+            if task.id in part.dependencies:
+                part.dependencies.remove(task.id)
+                logger.info(
+                    f"'{part.name}' does not wait for '{task.name}', which uses it"
+                )
+            waiting += [card for card in part.dependencies if card in by_id]
+
+
 class TaskGraphValidator:
     """
     Validates and auto-fixes task dependency graphs before commit.

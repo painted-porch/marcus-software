@@ -359,9 +359,10 @@ async def _fit_missing(
         return fits
     by_name = {task.name: task for task in builders}
     for answer in answers if isinstance(answers, list) else []:
-        if not isinstance(answer, dict) or answer.get("feature") not in fits:
+        feature = answer.get("feature") if isinstance(answer, dict) else None
+        if not isinstance(feature, str) or feature not in fits:
             continue
-        fit = fits[answer["feature"]]
+        fit = fits[feature]
         uses, criteria = answer.get("uses"), answer.get("acceptance_criteria")
         if isinstance(uses, list) and all(name in by_name for name in map(str, uses)):
             fit.uses = [by_name[str(name)] for name in uses]
@@ -465,6 +466,7 @@ async def check_spec_coverage(
                     priority=Priority.HIGH,
                     labels=["spec_gap"],
                     dependencies=[used.id for used in fits[feature].uses],
+                    uses=[used.id for used in fits[feature].uses],
                     acceptance_criteria=fits[feature].criteria,
                     estimated_hours=3.0,
                     assigned_to=None,
