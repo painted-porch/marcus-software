@@ -17,7 +17,7 @@ It moves here one small step at a time, and the kernel ends up knowing nothing a
 ## Status
 
 The repository was created on 2026-12-11.
-It holds the frame the moved code has to fit (one module that talks to the kernel, a test that fails if anything else does, and CI that runs both against a released kernel), the first code to arrive from the kernel, the reader of Claude Code's session logs, and the first new piece, a verifier agent that passes good work.
+It holds the frame the moved code has to fit (one module that talks to the kernel, a test that fails if anything else does, and CI that runs both against a released kernel), the first code to arrive from the kernel, the reader of Claude Code's session logs, a verifier agent that passes good work, and the planner, which turns a description into cards.
 
 | Here now | File |
 | --- | --- |
@@ -31,13 +31,13 @@ It holds the frame the moved code has to fit (one module that talks to the kerne
 | The landing, which puts checked work on `main` | `marcus_software/landing.py` |
 | The review of a builder's code: it runs the tests that go with the card's files, and asks a model, through Claude Code, whether the code does what the card asks for. The verifier uses it when started with `--review` | `marcus_software/review.py`, `marcus_software/validation/` |
 | Running one shell command to its end, for the verifier and the review | `marcus_software/commands.py` |
+| The planner, which turns a description into cards on a board | `marcus_software/planner/` |
 
 What arrives, in the order the kernel's plan gives it:
 
 | Arrives | From the kernel's | Kernel issue |
 | --- | --- | --- |
 | The checks a verifier runs, and landing passing work | `src/ai/validation/`, the git code in `src/marcus_mcp/tools/task.py` | [#928](https://github.com/painted-porch/marcus/issues/928), [#929](https://github.com/painted-porch/marcus/issues/929), [#930](https://github.com/painted-porch/marcus/issues/930) |
-| The decomposer, which turns a description into tasks | `src/marcus_mcp/tools/nlp.py` and what it calls | [#932](https://github.com/painted-porch/marcus/issues/932) |
 | One install that provides all of it | this repository | [#935](https://github.com/painted-porch/marcus/issues/935) |
 
 The whole plan is `docs/program/MODULARIZATION-PLAN.md` in the kernel repository.
@@ -54,6 +54,61 @@ The reader is kept for sessions a launcher cannot report, such as one killed bef
 Claude Code's documentation says this log format is internal and can change in any release.
 
 Worked example, from the logs of a real run on 2026-12-19 (three workers, six sessions): the reader returns 39 calls and 2,119,048 tokens, the same 39 calls, token for token and card for card, that the kernel's reader wrote to a ledger from the same logs.
+
+### The planner
+
+The planner turns a sentence or a page about a product into the cards that agents build it from.
+It came out of the Marcus server (kernel issue [#992](https://github.com/painted-porch/marcus/issues/992)) and is a client like any other now.
+**It needs a kernel of contract 4.3.0 or later, which no release has yet**; Marcus 0.5.1 refuses its cards, after the model has been asked.
+Until the kernel's own copy is deleted, both exist.
+
+Make a project:
+
+```bash
+python -m marcus_software.planner --url http://localhost:4298/mcp \
+    --name todo --project-root ~/projects/todo "Build a to-do app"
+```
+
+Add work to it later, which leaves the cards and files that are there as they are:
+
+```bash
+python -m marcus_software.planner --url http://localhost:4298/mcp \
+    --add-to <project id> --project-root ~/projects/todo "Add a search page"
+```
+
+**It asks a language model, and that costs money.**
+It reads which one, and the key, from the `ai` section of Marcus's `config_marcus.json`: the one named with `--config` or `MARCUS_CONFIG`, or the one in the current folder.
+The key can also come from `CLAUDE_API_KEY` or `OPENAI_API_KEY`.
+
+| Argument | Meaning |
+| --- | --- |
+| `"..."` or `@FILE` | the description, or a file that holds it |
+| `--project-root` | the project's folder, which the server must be able to reach too |
+| `--options` | the options of the kernel's `create_project`, as JSON or `@FILE`: `complexity` (`prototype`, `standard`, `enterprise`), `decomposer` (`feature_based`, `contract_first`), `verification_cards` and the rest |
+
+In order, it
+
+1. asks the model what the product must do, and what its users must be able to do;
+2. writes the designs into `docs/` and, for a new project, the first files. It adds files and replaces none that is there (a second design of one name gets a number), writes nothing outside the folder, and commits only what it wrote;
+3. sends Marcus the whole list of cards in one call, so agents never see half a plan;
+4. files each design on its card, with a sentence on how to use it, and reports what the model cost.
+
+The answer is JSON on standard output: Marcus's reply, with `planned` for what the planner knows and `warnings` for what could not be filed.
+The exit status is 0 when the cards are on the board, 1 when they are not (the answer then says why, and what the model cost), and 2 when the call was wrong.
+
+| File in `marcus_software/planner/` | What it does |
+| --- | --- |
+| `__main__.py` | the command |
+| `on_the_board.py` | talks to Marcus, and is the only file there that does |
+| `nlp_tools.py` | the stages in order; `plan()` returns the cards, the designs and the files |
+| `advanced_parser.py` | the questions about features, and the cards made of the answers |
+| `outcome_coverage.py`, `spec_coverage.py` | is there a card for all that was asked? |
+| `folder.py` | writes the first files into the project's folder, and commits them |
+| `providers/` | the language models it can ask |
+
+It is a copy, and was compared with the kernel's own on the same model answers: 12 new projects, with both ways of planning, three sizes, with and without check cards, and 2 additions to a project.
+The questions, cards, files, designs and costs were the same, but for two things.
+A card added to a project without check cards has the type `task` instead of `implement`, and a warning about such projects counts the README's card too.
 
 ### The verifier
 
@@ -272,7 +327,8 @@ MARCUS_KERNEL_PYTHON=../kernel-env/bin/python \
 .venv/bin/pytest -m integration
 ```
 
-Expected: 107 passed.
+Expected: 119 passed, 5 skipped.
+The five are the planner's, and run on a kernel of contract 4.3.0 or later.
 Without the two variables the tests are skipped on your machine and fail in CI, where a skipped live check would look like a passed one.
 
 ## Glossary
@@ -288,7 +344,7 @@ Without the two variables the tests are skipped on your machine and fail in CI, 
 | Kernel contract | the versioned list of tools and replies an extension may rely on: `docs/architecture/kernel-contract.md` in the kernel repository |
 | The door | `marcus_software/kernel.py`, the one module that talks to the kernel |
 | Kernel-door guard | `tests/unit/test_kernel_surface.py`, the test that keeps the door the only one |
-| Decomposer | the code that turns a prose description into a graph of board tasks |
+| Planner | the code that turns a prose description into cards on a board; older texts call it the decomposer |
 | Verifier | an agent that claims "verify" tasks, checks work it did not write, and reports a verdict |
 
 ## Related
