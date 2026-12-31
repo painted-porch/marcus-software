@@ -239,8 +239,8 @@ def _text(card: Written, key: str) -> str:
 
 
 def _plain(text: str) -> str:
-    """Return a text without what does not change its meaning."""
-    return " ".join(re.findall(r"\w+", text.lower()))
+    """Return a text without its spacing and last period, which say nothing."""
+    return " ".join(text.split()).rstrip(".")
 
 
 def _once(cards: Sequence[Written], key: str) -> str:

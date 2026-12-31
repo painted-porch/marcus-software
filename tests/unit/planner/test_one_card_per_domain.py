@@ -38,6 +38,25 @@ def test_values_of_a_wrong_form_are_left_out() -> None:
     assert (card["estimated_minutes"], card["acceptance_criteria"]) == (4, ["7"])
 
 
+def test_what_differs_by_one_sign_is_asked_twice() -> None:
+    """Two buttons of a calculator, or two keys, are two things to check."""
+    cards = [
+        _card(f"Key {key}", "a", acceptance_criteria=[f"'{key}' works", "It adds."])
+        for key in ("+", "-", "e", "E")
+    ]
+    cards.append(_card("Key +", "a", acceptance_criteria=["It  adds"]))
+    (card,) = one_card_per_domain(cards, _contracts("a")).domains
+
+    assert card["acceptance_criteria"] == [
+        "'+' works",
+        "It adds.",
+        "'-' works",
+        "'e' works",
+        "'E' works",
+    ]
+    assert "in 4 parts" in card["description"]
+
+
 def test_one_domain_takes_the_card_that_names_none() -> None:
     """There is no other place for it, and nobody else to wait for."""
     given = one_card_per_domain([_card("One", "a"), _card("Two")], _contracts("a"))
