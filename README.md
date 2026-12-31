@@ -89,7 +89,7 @@ The key can also come from `CLAUDE_API_KEY` or `OPENAI_API_KEY`.
 In order, it
 
 1. asks the model what the product must do, and what its users must be able to do;
-2. writes the designs into `docs/` and, for a new project, the first files;
+2. writes the designs into `docs/` and, for a new project, the first files. It adds files and replaces none of yours, writes nothing outside the folder, and commits only what it wrote;
 3. sends Marcus the whole list of cards in one call, so agents never see half a plan;
 4. files each design on its card, with a sentence on how to use it, and reports what the model cost.
 
@@ -103,6 +103,7 @@ The exit status is 0 when the cards are on the board, 1 when they are not (the a
 | `nlp_tools.py` | the stages in order; `plan()` returns the cards, the designs and the files |
 | `advanced_parser.py` | the questions about features, and the cards made of the answers |
 | `outcome_coverage.py`, `spec_coverage.py` | is there a card for all that was asked? |
+| `folder.py` | writes the first files into the project's folder, and commits them |
 | `providers/` | the language models it can ask |
 
 It is a copy, and was compared with the kernel's own on the same model answers: 12 new projects, with both ways of planning, three sizes, with and without check cards, and 2 additions to a project.
@@ -326,7 +327,7 @@ MARCUS_KERNEL_PYTHON=../kernel-env/bin/python \
 .venv/bin/pytest -m integration
 ```
 
-Expected: 107 passed, 5 skipped.
+Expected: 119 passed, 5 skipped.
 The five are the planner's, and run on a kernel of contract 4.3.0 or later.
 Without the two variables the tests are skipped on your machine and fail in CI, where a skipped live check would look like a passed one.
 

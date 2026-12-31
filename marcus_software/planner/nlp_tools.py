@@ -10,6 +10,7 @@ This refactored version eliminates code duplication by using base classes and ut
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,7 @@ from marcus_software.planner.errors import (  # noqa: E402
     BusinessLogicError,
     ErrorContext,
 )
+from marcus_software.planner.folder import add_file, commit
 from marcus_software.planner.models import Priority, Task, TaskStatus  # noqa: E402
 from marcus_software.planner.nlp_base import NaturalLanguageTaskCreator  # noqa: E402
 from marcus_software.planner.planned_cards import (  # noqa: E402
@@ -1907,7 +1909,7 @@ def _domain_slug(task_name: str) -> str:
     name = task_name.lower()
     if name.startswith("design "):
         name = name[7:]
-    return name.strip().replace(" ", "-")
+    return re.sub(r"[ /\\]", "-", name.strip())
 
 
 async def _generate_single_artifact(
@@ -2899,6 +2901,14 @@ async def _generate_project_scaffold(
         # Write each file to disk
         written = 0
         rejected = 0
+        # What the planner wrote: the designs, and the files below.
+        paths = [
+            f"{ARTIFACT_PATHS.get(art.get('artifact_type'), 'docs/artifacts')}/"
+            f"{art['filename']}"
+            for content in design_content.values()
+            for art in content.get("artifacts", [])
+            if art.get("filename")
+        ]
         for f in files:
             fpath = f.get("path")
             fcontent = f.get("content")
@@ -2926,9 +2936,12 @@ async def _generate_project_scaffold(
                     rejected += 1
                     continue
 
-            full_path = project_root_path / fpath
-            full_path.parent.mkdir(parents=True, exist_ok=True)
-            full_path.write_text(fcontent, encoding="utf-8")
+            there = (project_root_path / fpath).exists()
+            if not add_file(project_root_path, fpath, fcontent):
+                rejected += 1
+                continue
+            if not there:
+                paths.append(fpath)
             written += 1
 
             # #659: bind the placeholder to its owning implementation
@@ -2958,34 +2971,17 @@ async def _generate_project_scaffold(
                     task_to_path[raw_task_name] = fpath
 
         if rejected > 0:
-            logger.info(f"[scaffold] Rejected {rejected} over-generated " f"file(s)")
+            logger.info(f"[scaffold] Rejected {rejected} file(s)")
 
         logger.info(
             f"[scaffold] Wrote {written} scaffold file(s) " f"to {project_root}"
         )
 
         # Commit scaffold to main so worktrees inherit it
-        import subprocess
-
-        subprocess.run(
-            ["git", "add", "-A"],
-            cwd=project_root,
-            capture_output=True,
-        )
-        result = subprocess.run(
-            [
-                "git",
-                "commit",
-                "-m",
-                "scaffold: project infrastructure (Marcus)",
-            ],
-            cwd=project_root,
-            capture_output=True,
-        )
-        if result.returncode == 0:
+        if commit(
+            project_root_path, paths, "scaffold: project infrastructure (Marcus)"
+        ):
             logger.info("[scaffold] Committed scaffold to main")
-        else:
-            logger.warning(f"[scaffold] Commit failed: " f"{result.stderr.decode()}")
 
         return written > 0, task_to_path
 
