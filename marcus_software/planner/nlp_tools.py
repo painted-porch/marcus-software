@@ -1394,7 +1394,9 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
             When the description gives no cards.
         """
         given = {**(options or {}), "project_root": project_root}
-        self._names_in_use = set(names_in_use or ())
+        # A document that is there is the user's, or another plan's. A design
+        # that would be written over it gets a number, like a second name.
+        self._names_in_use = {*(names_in_use or ()), *_designs_in(Path(project_root))}
         tasks = await self.process_natural_language(
             description, project_name=project_name, options=given
         )
@@ -1907,6 +1909,17 @@ def _is_design_task(task: Any) -> bool:
     labels = getattr(task, "labels", []) or []
     name = getattr(task, "name", "")
     return "design" in labels and name.lower().startswith("design")
+
+
+def _designs_in(root: Path) -> List[str]:
+    """Return the names of the designs whose documents are in the folder."""
+    names = []
+    for spec in _DESIGN_ARTIFACT_SPECS:
+        folder = root / ARTIFACT_PATHS.get(str(spec["artifact_type"]), "docs/artifacts")
+        ending = str(spec["filename_template"]).removeprefix("{domain_slug}")
+        for document in folder.glob(f"*{ending}"):
+            names.append(f"Design {document.name.removesuffix(ending)}")
+    return names
 
 
 def _domain_slug(task_name: str) -> str:

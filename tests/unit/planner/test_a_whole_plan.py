@@ -136,3 +136,17 @@ def test_names_that_give_one_file_are_told_apart() -> None:
         "Design Pay Refund (2)",
         "Design pay-refund (3)",
     ]
+
+
+@pytest.mark.parametrize("strategy", ["feature_based", "contract_first"])
+async def test_a_document_of_the_users_is_kept(tmp_path: Path, strategy: str) -> None:
+    """A design that would have its name gets a number, in all its documents."""
+    mine = tmp_path / "docs/architecture/accounts-architecture.md"
+    mine.parent.mkdir(parents=True)
+    mine.write_text("mine")
+
+    plan = await _plan(tmp_path, decomposer=strategy)
+
+    assert mine.read_text() == "mine"
+    assert "Design Accounts (2)" in plan.designs
+    assert len(list(tmp_path.glob("docs/**/accounts-(2)-*.md"))) == 4

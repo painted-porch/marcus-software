@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Type
 
 import pytest
 
@@ -58,14 +58,19 @@ def test_more_work_for_a_project(done: List[Any], tmp_path: Path) -> None:
     assert done == [("add", "Search", "p-1", str(tmp_path), {})]
 
 
+@pytest.mark.parametrize("error", [BusinessLogicError, Exception])
 def test_a_failure_says_why_and_what_it_cost(
-    done: List[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    done: List[Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    error: Type[Exception],
 ) -> None:
     """There is no project to charge the calls to, so they are told here."""
 
     def fail(*_: Any) -> None:
         get_recorder().record_planner_call(operation="ask", provider="p", model="m")
-        raise BusinessLogicError("too vague")
+        raise error("too vague")
 
     monkeypatch.setattr(command, "make_project", fail)
 

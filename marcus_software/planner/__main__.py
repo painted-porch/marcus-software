@@ -21,16 +21,13 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from marcus_software.kernel import BoardConnectionError, MarcusClientError, open_board
+from marcus_software.kernel import open_board
 from marcus_software.planner import settings
 from marcus_software.planner.costs import get_recorder
-from marcus_software.planner.errors import PlanningError
 from marcus_software.planner.nlp_tools import NaturalLanguageProjectCreator
-from marcus_software.planner.on_the_board import (
-    NotOnTheBoard,
-    add_to_project,
-    make_project,
-)
+from marcus_software.planner.on_the_board import add_to_project, make_project
+
+logger = logging.getLogger(__name__)
 
 
 def _text(value: str) -> str:
@@ -134,15 +131,8 @@ def main(given: Optional[List[str]] = None) -> int:
                 str(root),
                 arguments.options,
             )
-    except (
-        BoardConnectionError,
-        MarcusClientError,
-        NotOnTheBoard,
-        PlanningError,
-        OSError,
-        RuntimeError,
-        ValueError,
-    ) as error:
+    except Exception as error:  # noqa: BLE001 - whoever asked reads JSON
+        logger.exception("The cards are not on the board")
         # There is no project to charge the calls to a model to.
         told = {"success": False, "error": str(error), "cost": get_recorder().taken()}
         print(json.dumps(told, indent=2))

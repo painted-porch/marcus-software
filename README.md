@@ -89,7 +89,7 @@ The key can also come from `CLAUDE_API_KEY` or `OPENAI_API_KEY`.
 In order, it
 
 1. asks the model what the product must do, and what its users must be able to do;
-2. writes the designs into `docs/` and, for a new project, the first files. It adds files and replaces none of yours, writes nothing outside the folder, and commits only what it wrote;
+2. writes the designs into `docs/` and, for a new project, the first files. It adds files and replaces none that is there (a second design of one name gets a number), writes nothing outside the folder, and commits only what it wrote;
 3. sends Marcus the whole list of cards in one call, so agents never see half a plan;
 4. files each design on its card, with a sentence on how to use it, and reports what the model cost.
 
