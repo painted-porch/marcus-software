@@ -2117,7 +2117,7 @@ Provide ONLY valid JSON, no preamble."""
         List[Dict[str, Any]]
             List of bundled design tasks
         """
-        bundled_design_tasks = []
+        bundled_design_tasks: List[Dict[str, Any]] = []
 
         # Create a lookup map for requirements
         req_map = {req.get("id"): req for req in functional_requirements}
@@ -2160,7 +2160,13 @@ Create design artifacts such as:
 - Integration specifications (how components communicate)"""
 
             # Create bundled design task
-            task_id = f"design_{domain_name.lower().replace(' ', '_')}"
+            # The id is a key: two domains must not share one, whatever their
+            # names are ("User Accounts" and "User_Accounts").
+            plain_id = task_id = f"design_{domain_name.lower().replace(' ', '_')}"
+            number = 1
+            while task_id in {made["id"] for made in bundled_design_tasks}:
+                number += 1
+                task_id = f"{plain_id}_{number}"
 
             bundled_design_tasks.append(
                 {

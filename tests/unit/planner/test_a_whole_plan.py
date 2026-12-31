@@ -127,6 +127,30 @@ async def test_a_design_is_not_written_through_a_link_that_leads_out(
     assert "generate_design_artifact" not in {operation for operation, _ in model}
 
 
+async def test_two_domains_of_one_id_both_get_their_design(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One's design had the other's scope, and two cards had one name."""
+    real = a_model.answer
+
+    def answer(operation: Any, prompt: str) -> str:
+        given = real(operation, prompt)
+        if operation != "discover_domains":
+            return given
+        return given.replace("Card Management", "User Accounts").replace(
+            '"Accounts"', '"User_Accounts"'
+        )
+
+    monkeypatch.setattr(a_model, "answer", answer)
+
+    plan = await _plan(tmp_path, decomposer="feature_based")
+
+    designs = [c for c in plan.specs if c["name"].startswith("Design ")]
+    names = [card["name"] for card in plan.specs]
+    assert len(designs) == len({card["description"] for card in designs}) == 2
+    assert len(names) == len(set(names))
+
+
 def test_names_that_give_one_file_are_told_apart() -> None:
     """A design's documents are named after its card."""
     names = ["Design Pay/Refund", "Design Pay Refund", "Design pay-refund"]

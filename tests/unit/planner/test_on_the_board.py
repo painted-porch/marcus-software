@@ -33,10 +33,11 @@ DECISIONS = [
 
 
 class _Planner:
-    """Has its plan ready."""
+    """Has its plan ready; ``paid`` says that it asks a model once."""
 
-    def __init__(self) -> None:
+    def __init__(self, paid: bool = False) -> None:
         self.asked: Dict[str, Any] = {}
+        self.paid = paid
 
     async def plan(
         self,
@@ -47,6 +48,8 @@ class _Planner:
         names_in_use: Optional[Any] = None,
     ) -> Plan:
         self.asked = {"name": project_name, "in use": names_in_use, "options": options}
+        if self.paid:
+            get_recorder().record_planner_call(operation="ask", provider="p", model="m")
         design = {"artifacts": [DOCUMENT], "decisions": DECISIONS}
         return Plan([dict(s) for s in SPECS], "feature_based", {"Design it": design})
 
@@ -80,8 +83,8 @@ class _Marcus:
         return given
 
 
-def _make(marcus: Any, **options: Any) -> Any:
-    return make_project(marcus, _Planner(), "Build it", "Cards", "/work", options)
+def _make(marcus: Any, paid: bool = False, **options: Any) -> Any:
+    return make_project(marcus, _Planner(paid), "Build it", "Cards", "/work", options)
 
 
 def test_the_cards_go_with_the_options_they_came_with() -> None:
@@ -130,15 +133,59 @@ def test_only_a_decision_with_its_reason_is_filed() -> None:
 
 def test_what_the_planning_cost_is_reported_once() -> None:
     """As a planner's, which holds no card."""
-    get_recorder().record_planner_call(operation="ask", provider="p", model="m")
     marcus, again = _Marcus(), _Marcus()
 
-    _make(marcus)
+    _make(marcus, paid=True)
     _make(again)
 
     given = marcus.asked("report_cost")
     assert (given["controller"], [c["api"] for c in given["cost"]]) == (True, ["ask"])
     assert "report_cost" not in [tool for tool, _ in again.calls]
+
+
+def test_what_could_not_be_reported_stays_with_its_project() -> None:
+    """It was charged to the next project the process planned."""
+    refusing = _Marcus(register_agent={"success": False, "error": "full"})
+    later = _Marcus()
+
+    reply = _make(refusing, paid=True)
+    _make(later)
+
+    assert [call["api"] for call in reply["cost"]] == ["ask"]
+    assert "report_cost" not in [tool for tool, _ in later.calls]
+
+
+def test_a_refused_cost_report_does_not_keep_the_designs_back() -> None:
+    """The agents need them; the costs are in the reply."""
+    marcus = _Marcus(report_cost={"success": False, "error": "full"})
+
+    reply = _make(marcus, paid=True)
+
+    assert marcus.asked("log_artifact")["filename"] == "it.md"
+    assert len(reply["cost"]) == 1 and "``cost``" in reply["warnings"][0]
+
+
+def test_a_document_that_fails_does_not_lose_the_costs() -> None:
+    """They are reported first."""
+    marcus = _Marcus(log_artifact=MarcusClientError("gone"))
+
+    reply = _make(marcus, paid=True)
+
+    assert len(marcus.asked("report_cost")["cost"]) == 1
+    assert "cost" not in reply
+
+
+def test_a_plan_that_failed_is_not_charged_to_the_next_project() -> None:
+    """Whoever asked for it can take its calls, until the next plan starts."""
+    with pytest.raises(NotOnTheBoard):
+        _make(_Marcus(create_project={"success": False, "error": "no"}), paid=True)
+    left = list(get_recorder().made)
+    marcus = _Marcus()
+
+    _make(marcus)
+
+    assert [call["api"] for call in left] == ["ask"]
+    assert "report_cost" not in [tool for tool, _ in marcus.calls]
 
 
 def test_work_is_added_to_the_project_that_is_there() -> None:

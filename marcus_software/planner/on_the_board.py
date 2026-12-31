@@ -105,7 +105,7 @@ def make_project(
     Dict[str, Any]
         Marcus's reply to ``create_project``, with ``planned``: what the
         planner knows of the project. ``warnings`` also holds what could not be
-        filed.
+        filed, and ``cost`` the calls to the model that are not on record.
 
     Raises
     ------
@@ -117,6 +117,7 @@ def make_project(
         When Marcus does not answer.
     """
     given = {**(options or {}), "project_root": project_root}
+    get_recorder().taken()  # those of a plan that failed are not this project's
     plan = asyncio.run(planner.plan(description, project_name, project_root, given))
     specs, design_cards = _with_ids(plan)
     reply = board.call(
@@ -177,6 +178,7 @@ def add_to_project(
         When Marcus does not answer.
     """
     given = {**(options or {}), "project_root": project_root}
+    get_recorder().taken()  # those of a plan that failed are not this project's
     status = board.call("get_project_status", {"project_id": project_id})
     if not status.get("success"):
         raise NotOnTheBoard(status)
@@ -243,40 +245,31 @@ def _filed(
     """
     warnings = list(reply.get("warnings") or [])
     agent = f"{AGENT}-{project_id}"
+    calls = get_recorder().taken()
+    documents = f"The documents are in {options['project_root']}/docs."
+    # The costs come first, so that no document can keep them off the record.
     try:
-        signed = board.call(
-            "register_agent",
-            {
-                "agent_id": agent,
-                "name": AGENT,
-                "role": AGENT,
-                "project_id": project_id,
-            },
-        )
-        if not signed.get("success"):
-            raise MarcusClientError(f"register_agent: {signed.get('error')}")
+        signed = {"agent_id": agent, "name": AGENT, "role": AGENT}
+        joined = board.call("register_agent", {**signed, "project_id": project_id})
+        if not joined.get("success"):
+            raise MarcusClientError(f"register_agent: {joined.get('error')}")
+        if calls:
+            cost = {"agent_id": agent, "cost": calls, "controller": True}
+            if board.call("report_cost", cost).get("success"):
+                calls = []
         lost = _file_designs(board, agent, plan, design_cards, options)
         if lost:
             warnings.append(
                 "Agents are not pointed to these parts of the project's designs, "
-                f"which could not be filed: {', '.join(lost)}. The documents are in "
-                f"{options['project_root']}/docs."
+                f"which could not be filed: {', '.join(lost)}. {documents}"
             )
-        calls = get_recorder().taken()
-        if calls:
-            receipt = board.call(
-                "report_cost", {"agent_id": agent, "cost": calls, "controller": True}
-            )
-            if not receipt.get("success"):
-                warnings.append(
-                    f"What the planning cost is not on record: {receipt.get('error')}"
-                )
     except MarcusClientError as error:
-        logger.error("The plan was not filed: %s", error)
+        logger.error("The plan of %s was not filed: %s", project_id, error)
         warnings.append(
-            f"The project's designs and costs could not be filed: {error}. The "
-            f"documents are in {options['project_root']}/docs."
+            f"The project's designs could not all be filed: {error}. {documents}"
         )
+    if calls:
+        warnings.append("What the planning cost is not on record. It is in ``cost``.")
     planned = {
         "strategy": plan.made_by,
         "domain": plan.domain,
@@ -286,7 +279,9 @@ def _filed(
         "coverage_before_fill": plan.coverage_before_fill,
         "coverage_after_fill": plan.coverage_after_fill,
     }
-    told = {"warnings": warnings} if warnings else {}
+    told: Dict[str, Any] = {"warnings": warnings} if warnings else {}
+    if calls:
+        told["cost"] = calls
     return {**reply, "project_id": project_id, **told, "planned": planned}
 
 
