@@ -151,6 +151,14 @@ def answer(operation: Optional[str], prompt: str) -> str:
                 }
             ]
         },
+        "align_foundation_tasks": {
+            "foundation_tasks": [
+                {
+                    "description": "The folders and the build",
+                    "acceptance_criteria": ["the project starts"],
+                }
+            ]
+        },
         "outcome_coverage_check": _coverage(prompt),
         "core_feature_mapping": {"core_feature_ids": ["board", "cards", "search"]},
         "outcome_gap_fill": {

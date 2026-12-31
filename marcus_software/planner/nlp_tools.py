@@ -9,6 +9,7 @@ This refactored version eliminates code duplication by using base classes and ut
 """
 
 import asyncio
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -1037,8 +1038,10 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
         description : str
             Project description (PRD text). Used as the primary input.
         domains : Optional[Dict[str, Any]], optional
-            The design documents of contract-first planning, whole. The
-            tasks take their names from them. ``None`` for the
+            The design documents of contract-first planning. Their
+            beginnings help to choose the tasks, and the tasks then take
+            their names from the whole of them
+            (:meth:`_in_the_designs_words`). ``None`` for the
             feature-based path, whose designs are written later and keep
             to these tasks instead (:func:`_agreed_already`).
 
@@ -1100,20 +1103,23 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
             "miss your work."
         )
 
-        # The builders' cards are written from these documents, so the shared
-        # ones must be too, and from all of them (painted-porch/marcus#1197).
+        # Build optional domain-contract section for higher-fidelity
+        # contract_first synthesis.  Feature-based path omits this.
         domain_section = ""
         if domains:
+            lines: List[str] = []
+            for domain_name, payload in domains.items():
+                artifacts = (
+                    payload.get("artifacts", []) if isinstance(payload, dict) else []
+                )
+                preview = ""
+                if artifacts:
+                    raw_content = artifacts[0].get("content", "")
+                    preview = str(raw_content)[:300].strip()
+                lines.append(f"Domain '{domain_name}':\n{preview}")
             domain_section = (
-                "\n\nContracts, already settled. The cards of the parallel agents "
-                "are written from them:\n\n"
-                f"{contracts_as_text(domains)}\n\n"
-                "Where a foundation task is about something the contracts "
-                "define, such as a data structure, a file or a setting, its "
-                "description and acceptance_criteria use the names, types, "
-                "values and defaults exactly as the contracts have them. Add no "
-                "field and no other name for one. Say nothing about a detail "
-                "that the contracts leave open."
+                "\n\nDomain Contracts (for higher-fidelity analysis):\n"
+                + "\n---\n".join(lines)
             )
 
         prompt = (
@@ -1212,11 +1218,12 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
             )
             return []
 
+        raw_tasks = [item for item in raw_tasks if isinstance(item, dict)]
+        if domains and raw_tasks:
+            raw_tasks = await self._in_the_designs_words(raw_tasks, domains)
         now = datetime.now(timezone.utc)
         foundation_tasks: List[Task] = []
         for item in raw_tasks:
-            if not isinstance(item, dict):
-                continue
             name = str(item.get("name", "Shared Foundation"))
             desc = str(item.get("description", "Shared foundation setup.")).rstrip(".")
             desc = desc + "." + _WORKFLOW_REMINDER
@@ -1284,6 +1291,89 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
             )
 
         return foundation_tasks
+
+    async def _in_the_designs_words(
+        self, shared: List[Dict[str, Any]], domains: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """
+        Reword the shared cards so that they name things as the designs do.
+
+        The builders' cards are written from the designs. A shared card that
+        is not calls the same data something else, and no builder can settle
+        that (painted-porch/marcus#1197).
+
+        This is a question of its own. A model that saw the designs while it
+        chose the shared cards put the builders' work in them. So here it may
+        change words only: an answer with another number of cards or criteria
+        is not used.
+
+        Parameters
+        ----------
+        shared : List[Dict[str, Any]]
+            The shared cards as the model chose them.
+        domains : Dict[str, Any]
+            The design documents by domain.
+
+        Returns
+        -------
+        List[Dict[str, Any]]
+            The same cards, reworded; as they were when that fails.
+        """
+        from marcus_software.planner.structured_llm import safe_structured_call
+
+        cards = [
+            {
+                "name": str(item.get("name", "")),
+                "description": str(item.get("description", "")),
+                "acceptance_criteria": _texts(item.get("acceptance_criteria")),
+            }
+            for item in shared
+        ]
+        prompt = (
+            "Several agents build one software project in parallel. Some cards "
+            "are built first, because the others need them. Those shared cards "
+            "were written before the contracts below were read, so they can call "
+            "a thing by another name than the contracts do.\n\n"
+            "Correct the wording of the shared cards, and nothing else:\n\n"
+            "- Where a card names a field, type, value, file, setting or default "
+            "that the contracts define, write it exactly as the contracts do. "
+            "Where it lists the fields of something, list those of the contracts, "
+            "all of them and no others.\n"
+            "- Leave every other sentence as it is.\n"
+            "- Add no work. Return the same cards in the same order, each with "
+            "the same number of acceptance_criteria in the same order. The "
+            "contracts' operations are built by other agents.\n\n"
+            f"## Shared cards\n\n{json.dumps(cards, indent=2, ensure_ascii=False)}"
+            f"\n\n## Contracts\n\n{contracts_as_text(domains)}\n\n"
+            "Return ONLY valid JSON with this exact structure:\n"
+            '{"foundation_tasks": [{"description": "...", '
+            '"acceptance_criteria": ["..."]}]}'
+        )
+        try:
+            answer = await safe_structured_call(
+                llm=self.prd_parser.llm_client,
+                prompt=prompt,
+                operation="align_foundation_tasks",
+                initial_max_tokens=2048,
+            )
+            reworded = answer.get("foundation_tasks") or []
+        except Exception as exc:
+            logger.warning(f"[pre-fork synthesis] shared cards not reworded: {exc}")
+            return shared
+        if not _same_shape(cards, reworded):
+            logger.warning(
+                "[pre-fork synthesis] shared cards not reworded: the answer adds "
+                "or drops a card or a criterion"
+            )
+            return shared
+        return [
+            {
+                **item,
+                "description": card["description"],
+                "acceptance_criteria": card["acceptance_criteria"],
+            }
+            for item, card in zip(shared, reworded)
+        ]
 
     async def _augment_tasks(
         self, tasks: List[Task], description: str, project_name: str
@@ -3010,6 +3100,28 @@ async def _generate_project_scaffold(
     except Exception as e:
         logger.warning(f"[scaffold] Failed: {e}")
         return False, task_to_path
+
+
+def _texts(value: Any) -> List[str]:
+    """Return the texts of a list that a model wrote, without blank ones."""
+    return [str(v) for v in value if str(v).strip()] if isinstance(value, list) else []
+
+
+def _same_shape(cards: List[Dict[str, Any]], reworded: Any) -> bool:
+    """Say whether an answer has the same cards, with as many criteria each."""
+    return (
+        isinstance(reworded, list)
+        and len(reworded) == len(cards)
+        and all(
+            isinstance(new, dict)
+            and isinstance(new.get("description"), str)
+            and new["description"].strip() != ""
+            and len(_texts(new.get("acceptance_criteria")))
+            == len(new.get("acceptance_criteria") or [])
+            == len(card["acceptance_criteria"])
+            for card, new in zip(cards, reworded)
+        )
+    )
 
 
 def _agreed_already(tasks: List[Task]) -> str:

@@ -208,10 +208,79 @@ async def test_shared_and_builders_cards_are_written_from_the_same_designs(
 
     await _plan(tmp_path, decomposer="contract_first")
 
-    (shared,) = _asked(model, "synthesize_foundation_tasks")
+    (shared,) = _asked(model, "align_foundation_tasks")
     (builders,) = _asked(model, "generate_contracts")
     assert shared.count(FIELDS) == builders.count(FIELDS) == 8
-    assert "exactly as the contracts" in shared
+
+
+async def test_what_is_shared_is_chosen_without_the_designs(
+    tmp_path: Path, model: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model that saw them whole put the builders' work in the shared cards."""
+    _with_long_designs(monkeypatch)
+
+    await _plan(tmp_path, decomposer="contract_first")
+
+    (chosen,) = _asked(model, "synthesize_foundation_tasks")
+    assert FIELDS not in chosen
+
+
+SHARED = "It starts and shows completed"
+
+
+@pytest.mark.parametrize(
+    ("reply", "kept"),
+    [
+        ([{"description": "The folders", "acceptance_criteria": [SHARED]}], False),
+        ([{"description": "Folders", "acceptance_criteria": [SHARED, "More"]}], True),
+        ([{"description": "Folders", "acceptance_criteria": []}], True),
+        ([{"description": "", "acceptance_criteria": [SHARED]}], True),
+        ([{"description": "Folders", "acceptance_criteria": [SHARED]}] * 2, True),
+        ([], True),
+        ("nonsense", True),
+    ],
+    ids=["reworded", "grown", "shrunk", "blank", "a card more", "none", "no list"],
+)
+async def test_shared_cards_are_reworded_and_never_grow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: Any, kept: bool
+) -> None:
+    """An answer that adds or drops anything is not used at all."""
+    real = a_model.answer
+    monkeypatch.setattr(
+        a_model,
+        "answer",
+        lambda operation, prompt: (
+            json.dumps({"foundation_tasks": reply})
+            if operation == "align_foundation_tasks"
+            else real(operation, prompt)
+        ),
+    )
+
+    plan = await _plan(tmp_path, decomposer="contract_first")
+
+    (card,) = [c for c in plan.specs if c.get("source_type") == "pre_fork_synthesis"]
+    assert card["name"] == "Project Setup"
+    assert (SHARED not in card["acceptance_criteria"]) is kept
+    assert "log_artifact" in card["description"]
+
+
+async def test_a_model_that_fails_leaves_the_shared_cards_as_they_were(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The project is planned all the same."""
+    real = a_model.answer
+
+    def answer(operation: Any, prompt: str) -> str:
+        if operation == "align_foundation_tasks":
+            raise RuntimeError("model is down")
+        return real(operation, prompt)
+
+    monkeypatch.setattr(a_model, "answer", answer)
+
+    plan = await _plan(tmp_path, decomposer="contract_first")
+
+    assert plan.made_by == "contract_first"
+    assert "Project Setup" in [card["name"] for card in plan.specs]
 
 
 async def test_designs_that_come_later_keep_to_the_shared_cards(
