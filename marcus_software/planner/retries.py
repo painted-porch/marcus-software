@@ -1,11 +1,11 @@
-"""Asking again when a call to a language model fails."""
+"""Asking a language model again when it fails, and several things at once."""
 
 import asyncio
 import logging
 import random
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -63,3 +63,31 @@ def with_retry(
         return asking
 
     return decorator
+
+
+async def together(*asks: Awaitable[Any]) -> List[Any]:
+    """
+    Wait for all of them, and leave none running when one fails.
+
+    ``asyncio.gather`` raises the first error and lets the others go on. They
+    would cost money for nothing, and could write their documents over those of
+    whatever is tried next.
+
+    Parameters
+    ----------
+    *asks : Awaitable[Any]
+        What to wait for.
+
+    Returns
+    -------
+    List[Any]
+        The answers, in the order given.
+    """
+    running = [asyncio.ensure_future(ask) for ask in asks]
+    try:
+        return await asyncio.gather(*running)
+    except BaseException:
+        for ask in running:
+            ask.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+        raise

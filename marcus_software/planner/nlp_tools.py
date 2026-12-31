@@ -38,7 +38,11 @@ from marcus_software.planner.planned_cards import (  # noqa: E402
     names_apart,
     seed_specs_of,
 )
-from marcus_software.planner.retries import RetryConfig, with_retry  # noqa: E402
+from marcus_software.planner.retries import (  # noqa: E402
+    RetryConfig,
+    together,
+    with_retry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2314,14 +2318,9 @@ async def _process_design_domain(
     )
 
     # Level 2 parallelism: 4 artifact calls + 1 decisions call all in flight
-    # at once for this domain. The nested ``asyncio.gather`` shape lets mypy
-    # infer the two result slots (list of artifacts, list of decisions)
-    # without a ``cast``. gather() propagates the first exception (after
-    # retries exhaust) and cancels the remaining coroutines.
-    artifact_results, decisions = await asyncio.gather(
-        asyncio.gather(*artifact_coros),
-        decisions_coro,
-    )
+    # at once for this domain. The first to fail (after its retries) stops
+    # the others.
+    *artifact_results, decisions = await together(*artifact_coros, decisions_coro)
 
     written_artifacts: List[Dict[str, Any]] = [
         a for a in artifact_results if a is not None
@@ -2473,7 +2472,7 @@ async def _generate_contracts_by_domain(
     # alone — the @with_retry layer only knows about a single failing
     # call, not the surrounding batch.
     try:
-        domain_results = await asyncio.gather(*domain_coros)
+        domain_results = await together(*domain_coros)
     except Exception as exc:
         domain_names = ", ".join(repr(name) for name, _ in domain_items)
         logger.error(
@@ -2651,7 +2650,7 @@ async def _generate_design_content(
     # alone — the @with_retry layer only knows about a single failing
     # call, not the surrounding batch.
     try:
-        task_results = await asyncio.gather(*task_coros)
+        task_results = await together(*task_coros)
     except Exception as exc:
         task_names = ", ".join(repr(t.name) for t in design_tasks)
         logger.error(
