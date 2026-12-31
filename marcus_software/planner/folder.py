@@ -9,14 +9,41 @@ import logging
 import os
 import subprocess
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
 
 
+def place(root: Path, path: str) -> Optional[Path]:
+    """
+    Find where in the project's folder a file goes.
+
+    Parameters
+    ----------
+    root : Path
+        The project's folder.
+    path : str
+        Where in it, as the model said.
+
+    Returns
+    -------
+    Optional[Path]
+        None when the path leads out of the folder, by ``..``, a link or an
+        absolute path, or into git's own folder, where a file can be a program
+        that git runs.
+    """
+    base = root.resolve()
+    target = (base / path).resolve()
+    if target == base or not target.is_relative_to(base):
+        return None
+    if any(part.lower() == ".git" for part in target.relative_to(base).parts):
+        return None
+    return target
+
+
 def add_file(root: Path, path: str, content: str) -> bool:
     """
-    Write a file that is not there yet.
+    Write a file, unless there is one: that is kept.
 
     Parameters
     ----------
@@ -30,17 +57,10 @@ def add_file(root: Path, path: str, content: str) -> bool:
     Returns
     -------
     bool
-        False when the path leads out of the folder, by ``..``, a link or an
-        absolute path, or into git's own folder, where a file can be a program
-        that git runs. Then nothing is written. True otherwise, also when a
-        file is there already: it is kept.
+        False when the path has no place in the folder (:func:`place`).
     """
-    base = root.resolve()
-    target = (base / path).resolve()
-    inside = target.is_relative_to(base) and target != base
-    if not inside or any(
-        part.lower() == ".git" for part in target.relative_to(base).parts
-    ):
+    target = place(root, path)
+    if target is None:
         logger.warning("Not written, as it is not in the project's folder: %r", path)
         return False
     if target.exists():

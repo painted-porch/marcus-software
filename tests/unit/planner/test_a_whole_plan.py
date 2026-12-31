@@ -12,7 +12,9 @@ from typing import Any, Dict
 
 import pytest
 
+from marcus_software.planner.errors import BusinessLogicError
 from marcus_software.planner.nlp_tools import NaturalLanguageProjectCreator, Plan
+from marcus_software.planner.planned_cards import names_apart
 from tests import a_model
 
 pytestmark = pytest.mark.unit
@@ -94,3 +96,43 @@ async def test_one_description_gives_one_plan(tmp_path: Path, model: Any) -> Non
     criteria = [[c.get("acceptance_criteria") for c in p.specs] for p in plans]
 
     assert criteria[0] == criteria[1]
+
+
+async def test_a_planner_does_not_mix_two_projects(tmp_path: Path) -> None:
+    """The second got no designs: those of the first were taken for its own."""
+    planner = NaturalLanguageProjectCreator()
+    for folder, strategy in (("one", "contract_first"), ("two", "feature_based")):
+        await planner.plan(
+            a_model.DESCRIPTION,
+            folder,
+            str(tmp_path / folder),
+            {"decomposer": strategy},
+        )
+
+    assert len(list(tmp_path.glob("two/docs/**/*.md"))) == 8
+
+
+async def test_a_design_is_not_written_through_a_link_that_leads_out(
+    tmp_path: Path, model: Any
+) -> None:
+    """No model is asked for a document that has no place."""
+    (tmp_path / "work").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "work/docs").symlink_to(tmp_path / "elsewhere")
+
+    with pytest.raises(BusinessLogicError, match="docs"):
+        await _plan(tmp_path / "work", decomposer="feature_based")
+
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+    assert "generate_design_artifact" not in {operation for operation, _ in model}
+
+
+def test_names_that_give_one_file_are_told_apart() -> None:
+    """A design's documents are named after its card."""
+    names = ["Design Pay/Refund", "Design Pay Refund", "Design pay-refund"]
+
+    assert names_apart(names) == [
+        "Design Pay/Refund",
+        "Design Pay Refund (2)",
+        "Design pay-refund (3)",
+    ]

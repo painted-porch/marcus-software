@@ -11,6 +11,7 @@ writes its designs and the project's first files before its cards.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Collection, Dict, List, Sequence
 
 from marcus_software.planner.models import DEFAULT_TASK_TYPE, Task, TaskStatus
@@ -24,6 +25,11 @@ IMPLEMENT = "implement"
 DESIGN_RECORD = "design-record"
 
 
+def _alike(name: str) -> str:
+    """Return the name as a file has it: names that give one file are alike."""
+    return re.sub(r"[ /\\]", "-", name.strip().casefold())
+
+
 def names_apart(names: Sequence[str], used: Collection[str] = ()) -> List[str]:
     """
     Return the names, the second of one name with a number.
@@ -31,7 +37,8 @@ def names_apart(names: Sequence[str], used: Collection[str] = ()) -> List[str]:
     The planner may give two cards one name, or one that the project has
     already. A seeded card is named by its dependents, so a name has to say
     which card is meant; and a design's document is named after its card, in
-    small letters, so it would be written over the other's.
+    small letters and with ``-`` for a space or a slash, so it would be written
+    over the other's.
 
     Parameters
     ----------
@@ -43,18 +50,18 @@ def names_apart(names: Sequence[str], used: Collection[str] = ()) -> List[str]:
     Returns
     -------
     List[str]
-        As many names, no two of them alike, whatever their case.
+        As many names, no two of which give one file.
     """
-    wanted = {name.strip().casefold() for name in names}
-    taken = {name.strip().casefold() for name in used}
+    wanted = {_alike(name) for name in names}
+    taken = {_alike(name) for name in used}
     apart: List[str] = []
     for asked in names:
         name = plain = asked.strip()
         number = 1
-        while name.casefold() in taken or (number > 1 and name.casefold() in wanted):
+        while _alike(name) in taken or (number > 1 and _alike(name) in wanted):
             number += 1
             name = f"{plain} ({number})"
-        taken.add(name.casefold())
+        taken.add(_alike(name))
         apart.append(name)
     return apart
 

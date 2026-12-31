@@ -30,7 +30,7 @@ from marcus_software.planner.errors import (  # noqa: E402
     BusinessLogicError,
     ErrorContext,
 )
-from marcus_software.planner.folder import add_file, commit
+from marcus_software.planner.folder import add_file, commit, place
 from marcus_software.planner.models import Priority, Task, TaskStatus  # noqa: E402
 from marcus_software.planner.nlp_base import NaturalLanguageTaskCreator  # noqa: E402
 from marcus_software.planner.planned_cards import (  # noqa: E402
@@ -244,6 +244,11 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
         # diverge whenever contract_first falls back to feature_based —
         # see the visible fallback at the end of this if-block.
         self._actual_decomposer: Optional[str] = None
+        # Of contract-first planning. Left from the project before, its
+        # designs would be taken for this one's.
+        self._contract_first_design_content: Optional[Dict[str, Dict[str, Any]]] = None
+        self._contract_first_requirements: Optional[List[Dict[str, Any]]] = None
+        self._contract_first_user_outcomes: Optional[List[Any]] = None
 
         # Coarse project classification produced by the PRD-analysis
         # LLM call (Marcus #546 Phase 0).  Set the moment a decomposer
@@ -2012,6 +2017,17 @@ async def _generate_single_artifact(
 
     domain = _domain_slug(domain_name)
     fname = spec["filename_template"].format(domain_slug=domain)
+    atype = spec["artifact_type"]
+    rel_path = Path(ARTIFACT_PATHS.get(atype, "docs/artifacts")) / fname
+    full_path = place(project_root_path, str(rel_path))
+    if full_path is None:
+        raise BusinessLogicError(
+            f"The design {rel_path} cannot be written: a link leads out of the "
+            f"project's folder {project_root_path}.",
+            context=ErrorContext(
+                operation="create_project", integration_name="nlp_tools"
+            ),
+        )
     desc = spec["description_template"].format(domain=domain_name)
 
     # Build the Sibling Domains block (GH-320 Option A). When the
@@ -2055,10 +2071,6 @@ async def _generate_single_artifact(
         return None
 
     # Write document to disk
-    atype = spec["artifact_type"]
-    base = ARTIFACT_PATHS.get(atype, "docs/artifacts")
-    rel_path = Path(base) / fname
-    full_path = project_root_path / rel_path
     full_path.parent.mkdir(parents=True, exist_ok=True)
     full_path.write_text(response.strip(), encoding="utf-8")
 
