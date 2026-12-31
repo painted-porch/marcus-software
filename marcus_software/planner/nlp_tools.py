@@ -19,6 +19,7 @@ from typing import Any, Collection, Dict, List, Optional, Tuple
 from marcus_software.planner.advanced_parser import (  # noqa: E402
     AdvancedPRDParser,
     ProjectConstraints,
+    contracts_as_text,
 )
 from marcus_software.planner.decomposer_config import is_contract_first  # noqa: E402
 
@@ -1036,10 +1037,10 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
         description : str
             Project description (PRD text). Used as the primary input.
         domains : Optional[Dict[str, Any]], optional
-            Domain contracts from contract-first decomposition.  When
-            provided, the prompt gains higher-fidelity context about
-            what each domain builds.  ``None`` for the feature-based
-            path (lower-fidelity, PRD text only).
+            The design documents of contract-first planning, whole. The
+            tasks take their names from them. ``None`` for the
+            feature-based path, whose designs are written later and keep
+            to these tasks instead (:func:`_agreed_already`).
 
         Returns
         -------
@@ -1099,23 +1100,20 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
             "miss your work."
         )
 
-        # Build optional domain-contract section for higher-fidelity
-        # contract_first synthesis.  Feature-based path omits this.
+        # The builders' cards are written from these documents, so the shared
+        # ones must be too, and from all of them (painted-porch/marcus#1197).
         domain_section = ""
         if domains:
-            lines: List[str] = []
-            for domain_name, payload in domains.items():
-                artifacts = (
-                    payload.get("artifacts", []) if isinstance(payload, dict) else []
-                )
-                preview = ""
-                if artifacts:
-                    raw_content = artifacts[0].get("content", "")
-                    preview = str(raw_content)[:300].strip()
-                lines.append(f"Domain '{domain_name}':\n{preview}")
             domain_section = (
-                "\n\nDomain Contracts (for higher-fidelity analysis):\n"
-                + "\n---\n".join(lines)
+                "\n\nContracts, already settled. The cards of the parallel agents "
+                "are written from them:\n\n"
+                f"{contracts_as_text(domains)}\n\n"
+                "Where a foundation task is about something the contracts "
+                "define, such as a data structure, a file or a setting, its "
+                "description and acceptance_criteria use the names, types, "
+                "values and defaults exactly as the contracts have them. Add no "
+                "field and no other name for one. Say nothing about a detail "
+                "that the contracts leave open."
             )
 
         prompt = (
@@ -3014,6 +3012,39 @@ async def _generate_project_scaffold(
         return False, task_to_path
 
 
+def _agreed_already(tasks: List[Task]) -> str:
+    """
+    Say what the shared cards settle, for the designs that come after them.
+
+    Feature by feature, the shared cards are thought of first. A design that
+    does not know them gives the same data other names
+    (painted-porch/marcus#1197).
+
+    Parameters
+    ----------
+    tasks : List[Task]
+        The planned cards.
+
+    Returns
+    -------
+    str
+        A section for the project's description; empty without shared cards.
+    """
+    shared = [task for task in tasks if task.source_type == "pre_fork_synthesis"]
+    if not shared:
+        return ""
+    lines = [
+        f"- {task.name}: {criterion}"
+        for task in shared
+        for criterion in task.acceptance_criteria or [task.description]
+    ]
+    return (
+        "\n\nAlready agreed, and built before everything else. Where your "
+        "document is about the same thing, use these names, types and values:\n"
+        + "\n".join(lines)
+    )
+
+
 async def _finish_designs(
     tasks: List[Task],
     description: str,
@@ -3070,7 +3101,7 @@ async def _finish_designs(
     if unwritten:
         content |= await _generate_design_content(
             tasks=unwritten,
-            project_description=description,
+            project_description=description + _agreed_already(tasks),
             project_name=project_name,
             project_root=project_root,
         )

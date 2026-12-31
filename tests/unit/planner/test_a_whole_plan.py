@@ -8,7 +8,7 @@ what they could not (painted-porch/marcus#1235).
 import json
 import subprocess
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import pytest
 
@@ -174,3 +174,77 @@ async def test_a_document_of_the_users_is_kept(tmp_path: Path, strategy: str) ->
     assert mine.read_text() == "mine"
     assert "Design Accounts (2)" in plan.designs
     assert len(list(tmp_path.glob("docs/**/accounts-(2)-*.md"))) == 4
+
+
+#: Far into a document, where the fields of an item are.
+FIELDS = "completed: true or false. Never a status."
+
+
+def _with_long_designs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Have the model write designs that open with a page of overview."""
+    real = a_model.answer
+
+    def answer(operation: Any, prompt: str) -> str:
+        if operation == "generate_design_artifact":
+            return "# A design\n\n" + "It is about cards. " * 40 + FIELDS
+        return real(operation, prompt)
+
+    monkeypatch.setattr(a_model, "answer", answer)
+
+
+def _asked(model: Any, operation: str) -> List[str]:
+    return [prompt for asked, prompt in model if asked == operation]
+
+
+async def test_shared_and_builders_cards_are_written_from_the_same_designs(
+    tmp_path: Path, model: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shared card's question saw 300 characters, and invented the fields.
+
+    In a real run it asked for ``status`` and the builder's card for
+    ``completed`` (painted-porch/marcus#1197).
+    """
+    _with_long_designs(monkeypatch)
+
+    await _plan(tmp_path, decomposer="contract_first")
+
+    (shared,) = _asked(model, "synthesize_foundation_tasks")
+    (builders,) = _asked(model, "generate_contracts")
+    assert shared.count(FIELDS) == builders.count(FIELDS) == 8
+    assert "exactly as the contracts" in shared
+
+
+async def test_designs_that_come_later_keep_to_the_shared_cards(
+    tmp_path: Path, model: Any
+) -> None:
+    """Feature by feature, the shared cards are there before any design."""
+    await _plan(tmp_path, decomposer="feature_based")
+
+    designs = _asked(model, "generate_design_artifact")
+    (shared,) = _asked(model, "synthesize_foundation_tasks")
+    assert len(designs) == 8
+    assert all("the project starts" in prompt for prompt in designs)
+    assert "contract" not in shared.lower()
+
+
+async def test_a_plan_without_shared_cards_says_nothing_of_them(
+    tmp_path: Path, model: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Most small projects have none."""
+    real = a_model.answer
+    monkeypatch.setattr(
+        a_model,
+        "answer",
+        lambda operation, prompt: (
+            '{"foundation_tasks": []}'
+            if operation == "synthesize_foundation_tasks"
+            else real(operation, prompt)
+        ),
+    )
+
+    await _plan(tmp_path, decomposer="feature_based")
+
+    assert not any(
+        "Already agreed" in prompt
+        for prompt in _asked(model, "generate_design_artifact")
+    )
