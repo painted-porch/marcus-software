@@ -35,7 +35,7 @@ with explicit ownership; IV catches anything composition missed.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Optional, Sequence
 from uuid import uuid4
 
 from marcus_software.planner.models import Priority, Task, TaskStatus
@@ -175,6 +175,7 @@ def build_composition_task(
     *,
     project_name: str,
     impl_tasks: List[Task],
+    also_joined: Sequence[Task] = (),
 ) -> Optional[Task]:
     """Synthesize a composition task when ``len(impl_tasks) >= 2``.
 
@@ -197,6 +198,11 @@ def build_composition_task(
         produced.  Caller filters to impl tasks (excluding foundation,
         design ghosts, etc.) before passing.  This list is **not
         mutated** — the helper is a pure function.
+    also_joined : Sequence[Task]
+        Other cards that build a part, such as those added for a missing
+        feature. They do not count towards the two that make a composition
+        necessary, but it waits for them: it and a command line both start
+        the product (painted-porch/marcus#1196).
 
     Returns
     -------
@@ -236,7 +242,7 @@ def build_composition_task(
         estimated_hours=1.5,
         # Hard deps on every impl task — composition must wait until
         # all implementations complete (nothing to wire otherwise).
-        dependencies=[t.id for t in impl_tasks],
+        dependencies=[t.id for t in (*impl_tasks, *also_joined)],
         labels=["composition", "marcus_synthesized"],
         source_type="composition_synthesis",
     )

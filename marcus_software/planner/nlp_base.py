@@ -10,7 +10,10 @@ from typing import Any, FrozenSet, List
 from marcus_software.planner.enhanced_task_classifier import EnhancedTaskClassifier
 from marcus_software.planner.models import Task
 from marcus_software.planner.nlp_task_utils import SafetyChecker
-from marcus_software.planner.task_graph_validator import TaskGraphValidator
+from marcus_software.planner.task_graph_validator import (
+    TaskGraphValidator,
+    keep_what_is_used_first,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +51,9 @@ class NaturalLanguageTaskCreator(ABC):
         """
         Put right what is wrong with the planner's dependencies.
 
-        A link to a card that does not exist is dropped, a circle is broken,
-        and a README card that waits for nothing waits for the builds. Each
+        A link that has a card's parts wait for the card is dropped, and so is
+        one to a card that does not exist. Any other circle is broken, and a
+        README card that waits for nothing waits for the builds. Each
         repair is a line in the log.
 
         Parameters
@@ -62,6 +66,7 @@ class NaturalLanguageTaskCreator(ABC):
         List[Task]
             The same cards, repaired.
         """
+        keep_what_is_used_first(tasks)
         fixed_tasks, user_warnings = TaskGraphValidator.validate_and_fix(
             tasks, self.cards_on_the_board
         )

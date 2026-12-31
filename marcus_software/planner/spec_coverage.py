@@ -19,7 +19,9 @@ Design
 2. _llm_confirm_uncovered  — LLM semantic-coverage judgment: which features
    does no task actually deliver? (issue #666). The ``find_uncovered_features``
    keyword scan is kept only as a non-fatal fallback when this call fails.
-3. check_spec_coverage     — orchestrates 1+2 and returns gap Task objects.
+3. _fit_missing            — LLM call, only when something is missing: which
+   planned cards does the feature use, and when is it done?
+4. check_spec_coverage     — orchestrates 1-3 and returns gap Task objects.
 
 Gap tasks are labeled ``spec_gap`` so Cato and agents can distinguish them
 from normal decomposed tasks. They are inserted into safe_tasks before
@@ -28,9 +30,11 @@ board creation so all agents see them.
 
 import json
 import logging
+import textwrap
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from marcus_software.planner.models import Priority, Task, TaskStatus
 
@@ -257,6 +261,136 @@ async def _llm_confirm_uncovered(
         return None
 
 
+@dataclass
+class _Fit:
+    """How a missing feature fits in with the planned cards."""
+
+    uses: List[Task]
+    criteria: List[str]
+
+
+def _builders_cards(tasks: List[Task]) -> List[Task]:
+    """Return the cards that build a part of the product.
+
+    Not the shared ones, which every card waits for anyway, and not the
+    planner's own designs.
+    """
+    return [
+        task
+        for task in tasks
+        if task.source_type not in ("pre_fork_synthesis", "bundled_design")
+        and "design" not in (task.labels or [])
+    ]
+
+
+async def _fit_missing(
+    description: str, missing: List[str], tasks: List[Task]
+) -> Dict[str, _Fit]:
+    """
+    Ask which planned cards each missing feature uses, and when it is done.
+
+    A command line or a screen calls what the other cards build. Its card was
+    offered at once, so its builder wrote those parts again
+    (painted-porch/marcus#1196).
+
+    It is a question of its own, asked only when something is missing. The one
+    that finds out what is missing stays as it is: a question that asks for
+    more answers the first part differently (painted-porch/marcus#1197).
+
+    Parameters
+    ----------
+    description : str
+        The project's description.
+    missing : List[str]
+        The features that no card delivers.
+    tasks : List[Task]
+        The planned cards.
+
+    Returns
+    -------
+    Dict[str, _Fit]
+        For every missing feature. One the model says nothing usable of waits
+        for every builder's card: a late start costs less than double work.
+    """
+    from marcus_software.planner.providers.llm_abstraction import LLMAbstraction
+
+    class _Ctx:
+        max_tokens = 1024
+
+    builders = _builders_cards(tasks)
+    fits = {
+        feature: _Fit(
+            uses=list(builders),
+            criteria=[f"{feature} works as the project description says"],
+        )
+        for feature in missing
+    }
+    listed = "\n".join(f"- {task.name}: {_delivers(task)}" for task in builders)
+    prompt = (
+        "A software project is planned as cards that several agents build in "
+        "parallel. These features of its description were forgotten and get a "
+        "card of their own now.\n\n"
+        f"PROJECT DESCRIPTION:\n{description}\n\n"
+        "PLANNED CARDS:\n"
+        f"{listed or '(none)'}\n\n"
+        "FORGOTTEN FEATURES:\n"
+        + "\n".join(f"- {feature}" for feature in missing)
+        + "\n\n"
+        "For each forgotten feature say:\n"
+        "- uses: the planned cards whose finished work it has to call or show. "
+        "A command line, a screen or an API uses the cards that do the work "
+        "behind it. A feature that stands alone uses none.\n"
+        "- acceptance_criteria: 2 to 5 short statements that anyone can check "
+        "on the finished product. Only what the project description asks for; "
+        "say what must work and not how to build it.\n\n"
+        "Return ONLY a JSON array, with feature and card names copied verbatim:\n"
+        '[{"feature": "...", "uses": ["<card name>"], '
+        '"acceptance_criteria": ["..."]}]'
+    )
+    try:
+        raw = str(
+            await LLMAbstraction().analyze(
+                prompt, _Ctx(), operation="fit_missing_features"
+            )
+        )
+        answers = json.loads(raw[raw.find("[") : raw.rfind("]") + 1])
+    except Exception as exc:
+        logger.warning(f"[spec_coverage] _fit_missing failed: {exc}")
+        return fits
+    by_name = {task.name: task for task in builders}
+    for answer in answers if isinstance(answers, list) else []:
+        feature = answer.get("feature") if isinstance(answer, dict) else None
+        if not isinstance(feature, str) or feature not in fits:
+            continue
+        fit = fits[feature]
+        uses, criteria = answer.get("uses"), answer.get("acceptance_criteria")
+        if isinstance(uses, list) and all(name in by_name for name in map(str, uses)):
+            fit.uses = [by_name[str(name)] for name in uses]
+        if isinstance(criteria, list) and any(str(c).strip() for c in criteria):
+            fit.criteria = [str(c).strip() for c in criteria if str(c).strip()]
+    return fits
+
+
+def _delivers(task: Task) -> str:
+    """Say in a line what a card delivers: its text opens with that."""
+    return textwrap.shorten(task.description.split("\n")[0], 300, placeholder=" ...")
+
+
+def _missing_description(feature: str, uses: List[Task]) -> str:
+    """Return the text of a missing feature's card."""
+    text = (
+        f"This feature was missing from the plan: '{feature}'. "
+        "Implement it as described in the project spec."
+    )
+    if uses:
+        text += (
+            " It uses what these cards deliver, and they are finished when you "
+            "start. Import and call their code; do not write it again:\n"
+            + "\n".join(f"- {task.name}: {_delivers(task)}" for task in uses)
+        )
+    return text
+
+
 async def check_spec_coverage(
     description: str,
     tasks: List[Task],
@@ -318,6 +452,7 @@ async def check_spec_coverage(
             f"{uncovered}"
         )
 
+        fits = await _fit_missing(description, uncovered, tasks)
         gap_tasks: List[Task] = []
         now = datetime.now(timezone.utc)
         for feature in uncovered:
@@ -326,15 +461,13 @@ async def check_spec_coverage(
                 Task(
                     id=f"gap_{uuid.uuid4().hex[:12]}",
                     name=task_name,
-                    description=(
-                        f"Spec coverage check found this feature missing from "
-                        f"the task list: '{feature}'. "
-                        f"Implement this feature as described in the project spec."
-                    ),
+                    description=_missing_description(feature, fits[feature].uses),
                     status=TaskStatus.TODO,
                     priority=Priority.HIGH,
                     labels=["spec_gap"],
-                    dependencies=[],
+                    dependencies=[used.id for used in fits[feature].uses],
+                    uses=[used.id for used in fits[feature].uses],
+                    acceptance_criteria=fits[feature].criteria,
                     estimated_hours=3.0,
                     assigned_to=None,
                     created_at=now,
