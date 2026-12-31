@@ -29,6 +29,13 @@ from marcus_software.planner.on_the_board import add_to_project, make_project
 
 logger = logging.getLogger(__name__)
 
+#: The options that take one of a few words.
+CHOICES = {
+    "complexity": ("prototype", "standard", "enterprise"),
+    "deployment": ("none", "internal", "production"),
+    "decomposer": ("feature_based", "contract_first"),
+}
+
 
 def _text(value: str) -> str:
     """Return the text, or what is in the file when it begins with ``@``."""
@@ -48,6 +55,11 @@ def _options(value: str) -> Dict[str, Any]:
         raise argparse.ArgumentTypeError(f"not JSON: {error}") from error
     if not isinstance(options, dict):
         raise argparse.ArgumentTypeError("not a JSON object")
+    for name, words in CHOICES.items():
+        if name in options and options[name] not in words:
+            raise argparse.ArgumentTypeError(
+                f"{name} is {options[name]!r} and not one of {', '.join(words)}"
+            )
     return options
 
 

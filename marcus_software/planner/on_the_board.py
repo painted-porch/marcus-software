@@ -9,6 +9,7 @@ their finished cards, and what the calls to the language model cost.
 
 import asyncio
 import logging
+import re
 import uuid
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Tuple
 
@@ -17,6 +18,9 @@ from marcus_software.planner.costs import get_recorder
 from marcus_software.planner.nlp_tools import Plan
 
 logger = logging.getLogger(__name__)
+
+#: The kernel contract the planner was written for, the first a server states.
+CONTRACT = (5, 0, 0)
 
 #: How the planner signs what it files.
 AGENT = "planner"
@@ -53,7 +57,7 @@ class Planner(Protocol):
 
 class NotOnTheBoard(RuntimeError):
     """
-    Marcus refused the cards.
+    Marcus refused the cards, or would refuse them.
 
     Parameters
     ----------
@@ -118,6 +122,7 @@ def make_project(
     """
     given = {**(options or {}), "project_root": project_root}
     get_recorder().taken()  # those of a plan that failed are not this project's
+    _new_enough(board)
     plan = asyncio.run(planner.plan(description, project_name, project_root, given))
     specs, design_cards = _with_ids(plan)
     reply = board.call(
@@ -125,7 +130,8 @@ def make_project(
         {
             "project_name": project_name,
             "description": description,
-            "options": {**given, "tasks": specs},
+            # The way that was taken, which is not always the one asked for.
+            "options": {**given, "decomposer": plan.made_by, "tasks": specs},
         },
     )
     if not reply.get("success"):
@@ -179,6 +185,7 @@ def add_to_project(
     """
     given = {**(options or {}), "project_root": project_root}
     get_recorder().taken()  # those of a plan that failed are not this project's
+    _new_enough(board)
     status = board.call("get_project_status", {"project_id": project_id})
     if not status.get("success"):
         raise NotOnTheBoard(status)
@@ -205,6 +212,25 @@ def add_to_project(
     if not reply.get("success"):
         raise NotOnTheBoard(reply)
     return _filed(board, project_id, plan, design_cards, given, reply)
+
+
+def _new_enough(board: Board) -> None:
+    """
+    Stop when the server is too old for the cards.
+
+    It would refuse them, but only once the model has been paid.
+    """
+    reply = board.call("ping")
+    stated = str(reply.get("contract_version") or "")
+    needed = ".".join(map(str, CONTRACT))
+    numbers = re.findall(r"\d+", stated)[:3]
+    if tuple(map(int, numbers)) < CONTRACT:
+        raise NotOnTheBoard(
+            {
+                "error": f"this planner needs kernel contract {needed}, and the "
+                f"server has {stated or 'an older one'}. Update Marcus"
+            }
+        )
 
 
 def _name_of(status: Mapping[str, Any]) -> str:
