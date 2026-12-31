@@ -1,0 +1,197 @@
+"""Unit tests for how a plan gets on a Marcus board (``on_the_board``)."""
+
+from typing import Any, Dict, List, Optional, Tuple
+
+import pytest
+
+from marcus_software.kernel import MarcusClientError
+from marcus_software.planner.costs import get_recorder
+from marcus_software.planner.nlp_tools import Plan
+from marcus_software.planner.on_the_board import (
+    NotOnTheBoard,
+    add_to_project,
+    make_project,
+)
+
+pytestmark = pytest.mark.unit
+
+SPECS = [
+    {"name": "Design it", "task_type": "design-record", "status": "done"},
+    {"name": "Build it", "depends_on": ["Design it"]},
+]
+DOCUMENT = {
+    "filename": "it.md",
+    "content": "How it works",
+    "artifact_type": "design",
+    "description": "The design",
+    "artifact_role": "implementation_spec",
+}
+DECISIONS = [
+    {"what": "One file", "why": "it is small", "impact": "every command"},
+    {"what": "No reason given"},
+]
+
+
+class _Planner:
+    """Has its plan ready."""
+
+    def __init__(self) -> None:
+        self.asked: Dict[str, Any] = {}
+
+    async def plan(
+        self,
+        description: str,
+        project_name: str,
+        project_root: str,
+        options: Optional[Dict[str, Any]] = None,
+        names_in_use: Optional[Any] = None,
+    ) -> Plan:
+        self.asked = {"name": project_name, "in use": names_in_use, "options": options}
+        design = {"artifacts": [DOCUMENT], "decisions": DECISIONS}
+        return Plan([dict(s) for s in SPECS], "feature_based", {"Design it": design})
+
+
+class _Marcus:
+    """Notes every call, and answers what the test says."""
+
+    def __init__(self, **answers: Any) -> None:
+        self.calls: List[Tuple[str, Dict[str, Any]]] = []
+        self.answers = {
+            "create_project": {"success": True, "project_id": "p-1", "task_ids": []},
+            "create_tasks": {"success": True, "tasks": []},
+            "get_project_status": {
+                "success": True,
+                "project": {"name": "Cards - Main Board"},
+            },
+            "query_project_history": {"success": True, "data": [{"name": "Old card"}]},
+            **answers,
+        }
+
+    def call(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Any:
+        self.calls.append((name, arguments or {}))
+        answer = self.answers.get(name, {"success": True})
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def asked(self, name: str) -> Dict[str, Any]:
+        """What the one call of this tool was given."""
+        (given,) = [arguments for tool, arguments in self.calls if tool == name]
+        return given
+
+
+def _make(marcus: Any, **options: Any) -> Any:
+    return make_project(marcus, _Planner(), "Build it", "Cards", "/work", options)
+
+
+def test_the_cards_go_with_the_options_they_came_with() -> None:
+    """Marcus gets a list of ready-made cards, as from any extension."""
+    marcus = _Marcus()
+
+    reply = _make(marcus, verification_cards={"commands": ["pytest"]})
+
+    sent = marcus.asked("create_project")
+    assert (sent["project_name"], sent["description"]) == ("Cards", "Build it")
+    assert sent["options"]["verification_cards"] == {"commands": ["pytest"]}
+    assert [card["name"] for card in sent["options"]["tasks"]] == [
+        "Design it",
+        "Build it",
+    ]
+    assert (reply["project_id"], reply["planned"]["strategy"]) == (
+        "p-1",
+        "feature_based",
+    )
+
+
+def test_a_design_is_filed_on_its_own_card() -> None:
+    """By the id the planner gave it, in its project, with how to use it."""
+    marcus = _Marcus()
+
+    _make(marcus)
+
+    cards = marcus.asked("create_project")["options"]["tasks"]
+    filed = marcus.asked("log_artifact")
+    assert "id" not in cards[1]
+    assert filed["task_id"] == cards[0]["id"] == marcus.asked("log_decision")["task_id"]
+    assert (filed["project_root"], filed["agent_id"]) == ("/work", "planner-p-1")
+    assert filed["guidance"].startswith("IMPLEMENTATION GUIDE")
+
+
+def test_only_a_decision_with_its_reason_is_filed() -> None:
+    """In the words Marcus takes a reason and an impact from."""
+    marcus = _Marcus()
+
+    _make(marcus)
+
+    assert marcus.asked("log_decision")["decision"] == (
+        "One file because it is small. This affects every command"
+    )
+
+
+def test_what_the_planning_cost_is_reported_once() -> None:
+    """As a planner's, which holds no card."""
+    get_recorder().record_planner_call(operation="ask", provider="p", model="m")
+    marcus, again = _Marcus(), _Marcus()
+
+    _make(marcus)
+    _make(again)
+
+    given = marcus.asked("report_cost")
+    assert (given["controller"], [c["api"] for c in given["cost"]]) == (True, ["ask"])
+    assert "report_cost" not in [tool for tool, _ in again.calls]
+
+
+def test_work_is_added_to_the_project_that_is_there() -> None:
+    """Under the name it was made by, and with no name used twice."""
+    marcus, planner = _Marcus(), _Planner()
+
+    add_to_project(marcus, planner, "Add it", "p-1", "/work")  # type: ignore[arg-type]
+
+    sent = marcus.asked("create_tasks")
+    assert (planner.asked["name"], planner.asked["in use"]) == ("Cards", ["Old card"])
+    assert (sent["project_id"], len(sent["options"]["tasks"])) == ("p-1", 2)
+    assert marcus.asked("log_artifact")["agent_id"] == "planner-p-1"
+
+
+@pytest.mark.parametrize(
+    "error", ["no room", {"message": "no room", "code": "X"}], ids=["text", "object"]
+)
+def test_a_refusal_is_told_in_marcuss_words(error: Any) -> None:
+    """Nothing is filed for a project that is not there."""
+    marcus = _Marcus(create_project={"success": False, "error": error})
+
+    with pytest.raises(NotOnTheBoard, match="refused the cards: no room"):
+        _make(marcus)
+
+    assert [tool for tool, _ in marcus.calls] == ["create_project"]
+
+
+def test_an_unknown_project_is_no_reason_to_ask_a_model() -> None:
+    """It costs money, and the cards would have nowhere to go."""
+    marcus = _Marcus(get_project_status={"success": False, "error": "unknown"})
+    planner = _Planner()
+
+    with pytest.raises(NotOnTheBoard):
+        add_to_project(marcus, planner, "Add it", "p-2", "/work")  # type: ignore[arg-type]
+
+    assert planner.asked == {}
+
+
+@pytest.mark.parametrize(
+    ("answers", "told"),
+    [
+        ({"log_artifact": {"success": False, "error": "full"}}, "it.md"),
+        ({"log_decision": {"success": False, "error": "full"}}, "One file"),
+        ({"register_agent": {"success": False, "error": "full"}}, "full"),
+        ({"register_agent": MarcusClientError("gone")}, "gone"),
+    ],
+)
+def test_what_cannot_be_filed_is_a_warning(answers: Any, told: str) -> None:
+    """The cards are on the board, and Marcus's own warnings stay."""
+    created = {"success": True, "project_id": "p-1", "warnings": ["Marcus says so"]}
+
+    reply = _make(_Marcus(create_project=created, **answers))
+
+    assert reply["success"] is True
+    assert reply["warnings"][0] == "Marcus says so"
+    assert told in reply["warnings"][1] and "/work/docs" in reply["warnings"][1]

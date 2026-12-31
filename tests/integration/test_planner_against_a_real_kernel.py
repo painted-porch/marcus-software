@@ -1,0 +1,143 @@
+"""
+Integration tests: a described project gets on a real Marcus board.
+
+The planner runs whole, on a model whose answers are fixed, so this costs
+nothing. The server is the one from ``conftest.py``. Its board, history and
+costs are then read as an agent would read them.
+
+The planner files its designs under its own name, which Marcus takes from
+kernel contract 4.3.0 on. On an older kernel these tests are skipped.
+"""
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pytest
+from marcus_toolkit import server as kernel_server
+
+from marcus_software.kernel import Board, open_board
+from marcus_software.planner import __main__ as command
+from marcus_software.planner import costs
+from tests import a_model
+
+pytestmark = pytest.mark.integration
+
+CHECKS = {"verification_cards": {"commands": ["pytest -q"]}}
+
+
+def _contract() -> tuple[int, ...]:
+    """Read the version in the checkout; the server does not say it."""
+    source = Path(os.environ["MARCUS_CHECKOUT"], "src/marcus_mcp/kernel_contract.py")
+    stated = re.search(r'KERNEL_CONTRACT_VERSION = "([\d.]+)"', source.read_text())
+    assert stated
+    return tuple(int(part) for part in stated[1].split("."))
+
+
+class _Project:
+    """One project the command made, and what Marcus says of it."""
+
+    def __init__(self, board: Board, reply: Dict[str, Any], root: Path) -> None:
+        self.board, self.reply, self.root = board, reply, root
+        self.id = str(reply["project_id"])
+
+    def history(self, what: str) -> List[Dict[str, Any]]:
+        """Marcus's record of the project."""
+        asked = {"project_id": self.id, "query_type": what}
+        return list(self.board.call("query_project_history", asked)["data"])
+
+    def cards(self) -> Dict[str, Dict[str, Any]]:
+        """The project's cards, by name."""
+        return {card["name"]: card for card in self.history("tasks")}
+
+    def context(self, card: str) -> Dict[str, Any]:
+        """What an agent is told that takes the card."""
+        asked = {"task_id": self.cards()[card]["task_id"]}
+        return dict(self.board.call("get_task_context", asked)["context"])
+
+
+@pytest.fixture
+def plan(
+    running_kernel: kernel_server.ServerUnderTest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: Any,
+) -> Any:
+    """Run the command, as a user would, and return its project."""
+    if _contract() < (4, 3, 0):
+        pytest.skip("this kernel does not take an artifact's author (contract 4.3.0)")
+    a_model.install(monkeypatch)
+    monkeypatch.setattr(costs, "_calls", costs.Calls())
+
+    def run(*target: str, **options: Any) -> _Project:
+        root = tmp_path / "work"
+        capsys.readouterr()
+        status = command.main(
+            ["--url", running_kernel.url, *target, "--project-root", str(root)]
+            + ["--options", json.dumps(options), a_model.DESCRIPTION]
+        )
+        reply = json.loads(capsys.readouterr().out)
+        assert status == 0, reply
+        return _Project(open_board(running_kernel.url), reply, root)
+
+    return run
+
+
+@pytest.mark.parametrize("strategy", ["feature_based", "contract_first"])
+def test_every_planned_card_is_on_the_board(plan: Any, strategy: str) -> None:
+    """With a check for each that makes code, and nothing to warn of."""
+    project = plan("--name", f"new {strategy}", decomposer=strategy, **CHECKS)
+    cards = project.cards()
+
+    assert "warnings" not in project.reply
+    assert project.reply["planned"]["strategy"] == strategy
+    assert (
+        sum(name.startswith("Implement") for name in cards)
+        == sum(name.startswith("Verify: Implement") for name in cards)
+        > 1
+    )
+
+
+def test_a_builder_is_pointed_to_the_designs(plan: Any) -> None:
+    """The documents, with how to use them, and the decisions behind them."""
+    project = plan("--name", "designs", decomposer="feature_based")
+    card = next(n for n in project.cards() if n.startswith("Implement Card board"))
+    papers = {a["filename"]: a for a in project.context(card)["artifacts"]}
+
+    contracts = next(n for n in papers if n.endswith("interface-contracts.md"))
+    assert papers[contracts]["usage_guidance"].startswith("COORDINATION REFERENCE")
+    assert {a["agent_id"] for a in project.history("artifacts")} == {
+        f"planner-{project.id}"
+    }
+    assert {d["what"] for d in project.history("decisions")} == {
+        "Keep cards in one table"
+    }
+
+
+def test_work_is_added_to_a_project_that_is_not_open(plan: Any) -> None:
+    """Its cards, designs and author are that project's, not the open one's."""
+    first = plan("--name", "first", decomposer="feature_based")
+    before = set(first.cards())
+    papers = len(first.history("artifacts"))
+    other = plan("--name", "second", decomposer="feature_based")
+    others = set(other.cards())
+
+    more = plan("--add-to", first.id, decomposer="feature_based")
+
+    assert set(more.cards()) > before
+    assert len(more.history("artifacts")) > papers
+    assert set(other.cards()) == others
+
+
+def test_what_the_planning_cost_is_on_record(
+    plan: Any, running_kernel: kernel_server.ServerUnderTest
+) -> None:
+    """Under the project, and by no call that Marcus made."""
+    project = plan("--name", "costs", decomposer="feature_based")
+    spent = project.board.call("get_cost_summary", {"project_id": project.id})
+
+    calls = spent["totals"]["events"]
+    assert calls > 5 and spent["totals"]["total_tokens"] == calls * 110
+    assert kernel_server.model_calls_in_log(running_kernel.log_path) == 0
