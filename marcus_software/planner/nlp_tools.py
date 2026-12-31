@@ -977,8 +977,7 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
         # The composition trigger is "multi-domain wiring needed" —
         # gap-fill tasks address outcome coverage gaps, not domain
         # multiplicity, so they must NOT count toward the trigger.
-        # Filter to source_type="contract_first" before passing.  IV's
-        # broad catch-all still covers any wiring gaps in gap-fill tasks.
+        # The composition waits for them all the same, to join them too.
         from marcus_software.planner.composition_synthesis import (
             build_composition_task,
         )
@@ -989,6 +988,11 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
         composition_task = build_composition_task(
             project_name=project_name,
             impl_tasks=contract_first_impl_tasks,
+            also_joined=[
+                t
+                for t in tasks
+                if t.source_type not in ("contract_first", "pre_fork_synthesis")
+            ],
         )
 
         # Design ghosts come first so the integration task's dependency
