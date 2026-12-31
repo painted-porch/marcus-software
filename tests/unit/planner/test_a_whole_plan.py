@@ -235,11 +235,27 @@ SHARED = "It starts and shows completed"
         ([{"description": "Folders", "acceptance_criteria": [SHARED, "More"]}], True),
         ([{"description": "Folders", "acceptance_criteria": []}], True),
         ([{"description": "", "acceptance_criteria": [SHARED]}], True),
+        ([{"description": "Folders", "acceptance_criteria": 42}], True),
+        ([{"description": "Folders", "acceptance_criteria": SHARED}], True),
+        ([{"description": "Folders"}], True),
+        ([SHARED], True),
         ([{"description": "Folders", "acceptance_criteria": [SHARED]}] * 2, True),
         ([], True),
         ("nonsense", True),
     ],
-    ids=["reworded", "grown", "shrunk", "blank", "a card more", "none", "no list"],
+    ids=[
+        "reworded",
+        "grown",
+        "shrunk",
+        "blank",
+        "a number",
+        "a text",
+        "nothing",
+        "no card",
+        "a card more",
+        "none",
+        "no list",
+    ],
 )
 async def test_shared_cards_are_reworded_and_never_grow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: Any, kept: bool

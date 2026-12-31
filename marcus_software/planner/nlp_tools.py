@@ -3116,8 +3116,9 @@ def _same_shape(cards: List[Dict[str, Any]], reworded: Any) -> bool:
             isinstance(new, dict)
             and isinstance(new.get("description"), str)
             and new["description"].strip() != ""
-            and len(_texts(new.get("acceptance_criteria")))
-            == len(new.get("acceptance_criteria") or [])
+            and isinstance(new.get("acceptance_criteria"), list)
+            and len(_texts(new["acceptance_criteria"]))
+            == len(new["acceptance_criteria"])
             == len(card["acceptance_criteria"])
             for card, new in zip(cards, reworded)
         )
