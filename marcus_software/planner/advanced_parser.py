@@ -9,7 +9,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from marcus_software.planner.dependency_inferer_hybrid import HybridDependencyInferer
 from marcus_software.planner.graph_augmentation import (
@@ -77,6 +77,39 @@ def _normalize_declared_file_path(raw: str) -> str:
     # the path as POSIX (normpath('a\\b') on Linux returns 'a\\b').
     posix_form = stripped.replace("\\", "/")
     return os.path.normpath(posix_form).replace("\\", "/")
+
+
+def contracts_as_text(contracts: Mapping[str, Mapping[str, Any]]) -> str:
+    """
+    Return every design document whole, for a question to the model.
+
+    Whatever is written about a project's data has to come from here: two
+    questions that saw different parts of it named different fields for one
+    thing (painted-porch/marcus#1197).
+
+    Parameters
+    ----------
+    contracts : Mapping[str, Mapping[str, Any]]
+        The documents by domain, as ``_generate_contracts_by_domain`` returns
+        them.
+
+    Returns
+    -------
+    str
+        Markdown, a section for each domain.
+    """
+    sections = []
+    for domain, payload in contracts.items():
+        documents = []
+        for document in payload.get("artifacts", []):
+            name = document.get("filename", "unknown")
+            documents.append(
+                f"### {name} ({document.get('artifact_type', 'artifact')})\n"
+                f"Path: {document.get('relative_path', name)}\n\n"
+                f"```\n{document.get('content', '')}\n```"
+            )
+        sections.append(f"## Domain: {domain}\n\n" + "\n\n".join(documents))
+    return "\n\n---\n\n".join(sections)
 
 
 def _extract_contract_domain_slug(contract_file: str) -> str:
@@ -1292,25 +1325,7 @@ class AdvancedPRDParser:
         generation prompt (``_ARTIFACT_PROMPT``) which already targets
         bounded artifacts.
         """
-        contract_sections = []
-        for domain_name, payload in contract_artifacts.items():
-            artifacts = payload.get("artifacts", [])
-            artifact_blocks = []
-            for art in artifacts:
-                filename = art.get("filename", "unknown")
-                relative_path = art.get("relative_path", filename)
-                artifact_type = art.get("artifact_type", "artifact")
-                content = art.get("content", "")
-                artifact_blocks.append(
-                    f"### {filename} ({artifact_type})\n"
-                    f"Path: {relative_path}\n\n"
-                    f"```\n{content}\n```"
-                )
-            contract_sections.append(
-                f"## Domain: {domain_name}\n\n" + "\n\n".join(artifact_blocks)
-            )
-
-        contracts_text = "\n\n---\n\n".join(contract_sections)
+        contracts_text = contracts_as_text(contract_artifacts)
 
         return f"""You are decomposing a software project into tasks based \
 on shared interface contracts.

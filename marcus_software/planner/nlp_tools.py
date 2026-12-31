@@ -9,6 +9,7 @@ This refactored version eliminates code duplication by using base classes and ut
 """
 
 import asyncio
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from typing import Any, Collection, Dict, List, Optional, Tuple
 from marcus_software.planner.advanced_parser import (  # noqa: E402
     AdvancedPRDParser,
     ProjectConstraints,
+    contracts_as_text,
 )
 from marcus_software.planner.decomposer_config import is_contract_first  # noqa: E402
 
@@ -1036,10 +1038,12 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
         description : str
             Project description (PRD text). Used as the primary input.
         domains : Optional[Dict[str, Any]], optional
-            Domain contracts from contract-first decomposition.  When
-            provided, the prompt gains higher-fidelity context about
-            what each domain builds.  ``None`` for the feature-based
-            path (lower-fidelity, PRD text only).
+            The design documents of contract-first planning. Their
+            beginnings help to choose the tasks, and the tasks then take
+            their names from the whole of them
+            (:meth:`_in_the_designs_words`). ``None`` for the
+            feature-based path, whose designs are written later and keep
+            to these tasks instead (:func:`_agreed_already`).
 
         Returns
         -------
@@ -1214,11 +1218,12 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
             )
             return []
 
+        raw_tasks = [item for item in raw_tasks if isinstance(item, dict)]
+        if domains and raw_tasks:
+            raw_tasks = await self._in_the_designs_words(raw_tasks, domains)
         now = datetime.now(timezone.utc)
         foundation_tasks: List[Task] = []
         for item in raw_tasks:
-            if not isinstance(item, dict):
-                continue
             name = str(item.get("name", "Shared Foundation"))
             desc = str(item.get("description", "Shared foundation setup.")).rstrip(".")
             desc = desc + "." + _WORKFLOW_REMINDER
@@ -1286,6 +1291,89 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
             )
 
         return foundation_tasks
+
+    async def _in_the_designs_words(
+        self, shared: List[Dict[str, Any]], domains: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """
+        Reword the shared cards so that they name things as the designs do.
+
+        The builders' cards are written from the designs. A shared card that
+        is not calls the same data something else, and no builder can settle
+        that (painted-porch/marcus#1197).
+
+        This is a question of its own. A model that saw the designs while it
+        chose the shared cards put the builders' work in them. So here it may
+        change words only: an answer with another number of cards or criteria
+        is not used.
+
+        Parameters
+        ----------
+        shared : List[Dict[str, Any]]
+            The shared cards as the model chose them.
+        domains : Dict[str, Any]
+            The design documents by domain.
+
+        Returns
+        -------
+        List[Dict[str, Any]]
+            The same cards, reworded; as they were when that fails.
+        """
+        from marcus_software.planner.structured_llm import safe_structured_call
+
+        cards = [
+            {
+                "name": str(item.get("name", "")),
+                "description": str(item.get("description", "")),
+                "acceptance_criteria": _texts(item.get("acceptance_criteria")),
+            }
+            for item in shared
+        ]
+        prompt = (
+            "Several agents build one software project in parallel. Some cards "
+            "are built first, because the others need them. Those shared cards "
+            "were written before the contracts below were read, so they can call "
+            "a thing by another name than the contracts do.\n\n"
+            "Correct the wording of the shared cards, and nothing else:\n\n"
+            "- Where a card names a field, type, value, file, setting or default "
+            "that the contracts define, write it exactly as the contracts do. "
+            "Where it lists the fields of something, list those of the contracts, "
+            "all of them and no others.\n"
+            "- Leave every other sentence as it is.\n"
+            "- Add no work. Return the same cards in the same order, each with "
+            "the same number of acceptance_criteria in the same order. The "
+            "contracts' operations are built by other agents.\n\n"
+            f"## Shared cards\n\n{json.dumps(cards, indent=2, ensure_ascii=False)}"
+            f"\n\n## Contracts\n\n{contracts_as_text(domains)}\n\n"
+            "Return ONLY valid JSON with this exact structure:\n"
+            '{"foundation_tasks": [{"description": "...", '
+            '"acceptance_criteria": ["..."]}]}'
+        )
+        try:
+            answer = await safe_structured_call(
+                llm=self.prd_parser.llm_client,
+                prompt=prompt,
+                operation="align_foundation_tasks",
+                initial_max_tokens=2048,
+            )
+            reworded = answer.get("foundation_tasks") or []
+        except Exception as exc:
+            logger.warning(f"[pre-fork synthesis] shared cards not reworded: {exc}")
+            return shared
+        if not _same_shape(cards, reworded):
+            logger.warning(
+                "[pre-fork synthesis] shared cards not reworded: the answer adds "
+                "or drops a card or a criterion"
+            )
+            return shared
+        return [
+            {
+                **item,
+                "description": card["description"],
+                "acceptance_criteria": card["acceptance_criteria"],
+            }
+            for item, card in zip(shared, reworded)
+        ]
 
     async def _augment_tasks(
         self, tasks: List[Task], description: str, project_name: str
@@ -3014,6 +3102,62 @@ async def _generate_project_scaffold(
         return False, task_to_path
 
 
+def _texts(value: Any) -> List[str]:
+    """Return the texts of a list that a model wrote, without blank ones."""
+    return [str(v) for v in value if str(v).strip()] if isinstance(value, list) else []
+
+
+def _same_shape(cards: List[Dict[str, Any]], reworded: Any) -> bool:
+    """Say whether an answer has the same cards, with as many criteria each."""
+    return (
+        isinstance(reworded, list)
+        and len(reworded) == len(cards)
+        and all(
+            isinstance(new, dict)
+            and isinstance(new.get("description"), str)
+            and new["description"].strip() != ""
+            and isinstance(new.get("acceptance_criteria"), list)
+            and len(_texts(new["acceptance_criteria"]))
+            == len(new["acceptance_criteria"])
+            == len(card["acceptance_criteria"])
+            for card, new in zip(cards, reworded)
+        )
+    )
+
+
+def _agreed_already(tasks: List[Task]) -> str:
+    """
+    Say what the shared cards settle, for the designs that come after them.
+
+    Feature by feature, the shared cards are thought of first. A design that
+    does not know them gives the same data other names
+    (painted-porch/marcus#1197).
+
+    Parameters
+    ----------
+    tasks : List[Task]
+        The planned cards.
+
+    Returns
+    -------
+    str
+        A section for the project's description; empty without shared cards.
+    """
+    shared = [task for task in tasks if task.source_type == "pre_fork_synthesis"]
+    if not shared:
+        return ""
+    lines = [
+        f"- {task.name}: {criterion}"
+        for task in shared
+        for criterion in task.acceptance_criteria or [task.description]
+    ]
+    return (
+        "\n\nAlready agreed, and built before everything else. Where your "
+        "document is about the same thing, use these names, types and values:\n"
+        + "\n".join(lines)
+    )
+
+
 async def _finish_designs(
     tasks: List[Task],
     description: str,
@@ -3070,7 +3214,7 @@ async def _finish_designs(
     if unwritten:
         content |= await _generate_design_content(
             tasks=unwritten,
-            project_description=description,
+            project_description=description + _agreed_already(tasks),
             project_name=project_name,
             project_root=project_root,
         )
