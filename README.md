@@ -94,6 +94,8 @@ In order, it
 4. files each design on its card, with a sentence on how to use it, and reports what the model cost.
 
 The answer is JSON on standard output: Marcus's reply, with `planned` for what the planner knows and `warnings` for what could not be filed.
+With `contract_first` the design is divided into domains, and each has one card, because two builders would write the same files.
+`planned.cards` says how many cards the model wrote, which of them are a part of another card now, and how many were sent to the board.
 The exit status is 0 when the cards are on the board, 1 when they are not (the answer then says why, and what the model cost), and 2 when the call was wrong.
 
 | File in `marcus_software/planner/` | What it does |
@@ -102,6 +104,7 @@ The exit status is 0 when the cards are on the board, 1 when they are not (the a
 | `on_the_board.py` | talks to Marcus, and is the only file there that does |
 | `nlp_tools.py` | the stages in order; `plan()` returns the cards, the designs and the files |
 | `advanced_parser.py` | the questions about features, and the cards made of the answers |
+| `one_card_per_domain.py` | joins the cards of one domain, and keeps what each asks for |
 | `outcome_coverage.py`, `spec_coverage.py` | is there a card for all that was asked? |
 | `folder.py` | writes the first files into the project's folder, and commits them |
 | `providers/` | the language models it can ask |

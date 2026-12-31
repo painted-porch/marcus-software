@@ -35,6 +35,7 @@ from marcus_software.planner.errors import (  # noqa: E402
 from marcus_software.planner.folder import add_file, commit, place
 from marcus_software.planner.models import Priority, Task, TaskStatus  # noqa: E402
 from marcus_software.planner.nlp_base import NaturalLanguageTaskCreator  # noqa: E402
+from marcus_software.planner.one_card_per_domain import JOINING  # noqa: E402
 from marcus_software.planner.planned_cards import (  # noqa: E402
     name_apart,
     names_apart,
@@ -78,6 +79,12 @@ class Plan:
         The kind of product, as the model saw it.
     intent_fidelity_score, coverage_before_fill, coverage_after_fill
         How well the cards cover what was asked, when that was measured.
+    cards_written : Optional[int]
+        How many cards the model wrote. None for ``feature_based``, where it
+        writes requirements.
+    cards_joined : List[str]
+        The names of those that are a part of another card, not one of their
+        own.
     """
 
     specs: List[Dict[str, Any]]
@@ -89,6 +96,8 @@ class Plan:
     intent_fidelity_score: Optional[float] = None
     coverage_before_fill: Optional[float] = None
     coverage_after_fill: Optional[float] = None
+    cards_written: Optional[int] = None
+    cards_joined: List[str] = field(default_factory=list)
 
 
 def _task_type_breakdown(
@@ -255,6 +264,7 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
         self._contract_first_design_content: Optional[Dict[str, Dict[str, Any]]] = None
         self._contract_first_requirements: Optional[List[Dict[str, Any]]] = None
         self._contract_first_user_outcomes: Optional[List[Any]] = None
+        self._contract_first_cards: Dict[str, Any] = {}
 
         # Coarse project classification produced by the PRD-analysis
         # LLM call (Marcus #546 Phase 0).  Set the moment a decomposer
@@ -951,6 +961,7 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
         # forward them: the integration task's description names what a
         # user must be able to do.
         self._contract_first_user_outcomes = list(prd_analysis.user_outcomes or [])
+        self._contract_first_cards = decompose_result.telemetry.get("cards", {})
 
         logger.info(
             f"[decomposer] contract_first: synthesized "
@@ -982,6 +993,8 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
             build_composition_task,
         )
 
+        joining = next((t for t in tasks if t.source_type == JOINING), None)
+        tasks = [t for t in tasks if t is not joining]
         contract_first_impl_tasks = [
             t for t in tasks if t.source_type == "contract_first"
         ]
@@ -993,6 +1006,7 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
                 for t in tasks
                 if t.source_type not in ("contract_first", "pre_fork_synthesis")
             ],
+            also_asked=joining,
         )
 
         # Design ghosts come first so the integration task's dependency
@@ -1531,6 +1545,8 @@ class NaturalLanguageProjectCreator(NaturalLanguageTaskCreator):
             intent_fidelity_score=self._project_intent_fidelity_score,
             coverage_before_fill=self._project_coverage_before_fill,
             coverage_after_fill=self._project_coverage_after_fill,
+            cards_written=self._contract_first_cards.get("written"),
+            cards_joined=self._contract_first_cards.get("joined", []),
         )
 
     def _build_constraints(

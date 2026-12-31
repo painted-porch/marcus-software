@@ -52,6 +52,24 @@ class _Project:
         """The project's cards, by name."""
         return {card["name"]: card for card in self.history("tasks")}
 
+    def build(self, count: int) -> Dict[str, Dict[str, Any]]:
+        """Take and finish cards as an agent does; return what it was given."""
+        me = {"agent_id": "builder"}
+        self.board.call(
+            "register_agent",
+            {**me, "name": "B", "role": "Developer", "project_id": self.id},
+        )
+        given = {}
+        for _ in range(count):
+            task = self.board.call("request_next_task", me)["task"]
+            given[task["name"]] = task
+            done = self.board.call(
+                "report_task_progress",
+                {**me, "task_id": task["id"], "status": "completed", "progress": 100},
+            )
+            assert done["success"], done
+        return given
+
     def context(self, card: str) -> Dict[str, Any]:
         """What an agent is told that takes the card."""
         asked = {"task_id": self.cards()[card]["task_id"]}
@@ -98,6 +116,46 @@ def test_every_planned_card_is_on_the_board(plan: Any, strategy: str) -> None:
         == sum(name.startswith("Verify: Implement") for name in cards)
         > 1
     )
+
+
+def test_all_that_the_model_planned_is_asked_of_somebody(
+    plan: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three cards for each domain: what a builder is given names all three."""
+    real = a_model.answer
+
+    def answer(operation: Any, prompt: str) -> str:
+        given = real(operation, prompt)
+        if operation != "generate_contracts":
+            return given
+        cards = [
+            {
+                **card,
+                "name": f"{card['name']} {step}",
+                "description": f"People can {step} in {card['name']}",
+                "acceptance_criteria": [f"{step} works in {card['name']}"],
+            }
+            for card in json.loads(given)["tasks"]
+            for step in ("add", "list", "delete")
+        ]
+        return json.dumps({"tasks": cards})
+
+    monkeypatch.setattr(a_model, "answer", answer)
+    project = plan("--name", "nine", decomposer="contract_first")
+    counted = project.reply["planned"]["cards"]
+    given = project.build(3)
+
+    for domain in ("Implement Accounts", "Implement Card Management"):
+        told = json.dumps(given[domain])
+        for step in ("add", "list", "delete"):
+            assert re.search(rf"People can {step} in Implement part \d", told)
+            assert re.search(rf"{step} works in Implement part \d", told)
+    assert (counted["written_by_the_model"], len(counted["joined_to_another"])) == (
+        6,
+        4,
+    )
+    # Marcus adds a card of its own, about the project.
+    assert counted["sent_to_the_board"] == len(project.reply["task_ids"]) - 1
 
 
 def test_a_builder_is_pointed_to_the_designs(plan: Any) -> None:

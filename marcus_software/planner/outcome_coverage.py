@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
 from datetime import datetime, timezone
@@ -40,6 +41,7 @@ from typing import (
 
 from marcus_software.planner.graph_augmentation import AugmentationResult
 from marcus_software.planner.models import Priority, Task, TaskStatus
+from marcus_software.planner.one_card_per_domain import JOINING, domain_slug
 from marcus_software.planner.outcome_coverage_config import is_outcome_coverage_enabled
 from marcus_software.planner.outcome_extractor import UserOutcome
 from marcus_software.planner.task_classification import (
@@ -1381,8 +1383,12 @@ def _resolve_gap_anchor_ids(
         return {}
 
     integration_anchor_id = _find_integration_verification_task_id(tasks)
-    fallback_anchor_id = tasks[0].id if tasks else None
-    task_by_id: Dict[str, Task] = {t.id: t for t in tasks}
+    # Not the cards every other waits for: what a user can do is no shared
+    # setup, and on such a card it is called planned and nobody builds it
+    # (painted-porch/marcus#1211). Nor what only joins the parts.
+    shared = ("pre_fork_synthesis", JOINING)
+    builders = [t for t in tasks if t.source_type not in shared] or tasks
+    task_by_id: Dict[str, Task] = {t.id: t for t in builders}
 
     stub_for_idx: Dict[str, int] = {
         f"{STUB_TASK_ID_PREFIX}{idx}": idx for idx in range(len(gap_dicts))
@@ -1409,11 +1415,22 @@ def _resolve_gap_anchor_ids(
         if not anchor_id:
             anchor_id = integration_anchor_id
         if not anchor_id:
-            anchor_id = fallback_anchor_id
+            anchor_id = _of_the_domain_it_names(gap_dicts[idx], builders)
         if anchor_id:
             stub_to_anchor[f"{STUB_TASK_ID_PREFIX}{idx}"] = anchor_id
 
     return stub_to_anchor
+
+
+def _of_the_domain_it_names(gap: Dict[str, Any], cards: List[Task]) -> Optional[str]:
+    """Return the id of the card whose domain a gap is in, or of the first."""
+    told = f"{gap.get('responsibility')} {gap.get('contract_file')}"
+    named = {domain_slug(path) for path in re.findall(r"[\w./-]+\.\w+", told)}
+    for card in cards:
+        file = str((card.source_context or {}).get("contract_file") or "")
+        if file and domain_slug(file) in named:
+            return card.id
+    return cards[0].id if cards else None
 
 
 def _translate_stub_ids_to_anchor_ids(
@@ -1487,8 +1504,8 @@ def _route_gap_fill_to_criteria(
        (end-to-end flows, performance, accessibility) belong on the
        project's verification surface, not on a single feature
        implementation.
-    3. Else, fall back to the first task in the input list — degraded
-       but functional. Only reached when the project has neither a
+    3. Else, fall back to the card of the domain the gap names, or to the
+       first one. Only reached when the project has neither a
        native co-anchor nor an integration-verification task.
 
     Note that ``coverage_before_fill`` is accepted in the signature

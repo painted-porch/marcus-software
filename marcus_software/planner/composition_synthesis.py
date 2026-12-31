@@ -176,6 +176,7 @@ def build_composition_task(
     project_name: str,
     impl_tasks: List[Task],
     also_joined: Sequence[Task] = (),
+    also_asked: Optional[Task] = None,
 ) -> Optional[Task]:
     """Synthesize a composition task when ``len(impl_tasks) >= 2``.
 
@@ -203,6 +204,9 @@ def build_composition_task(
         feature. They do not count towards the two that make a composition
         necessary, but it waits for them: it and a command line both start
         the product (painted-porch/marcus#1196).
+    also_asked : Optional[Task]
+        What the plan itself says about joining the parts. Its text and its
+        criteria go on this card (painted-porch/marcus#1211).
 
     Returns
     -------
@@ -229,10 +233,13 @@ def build_composition_task(
         return None
 
     now = datetime.now(timezone.utc)
+    description = _build_composition_description(project_name)
+    if also_asked is not None:
+        description += f"\n\nThe plan also asks this of you:\n{also_asked.description}"
     return Task(
         id=f"composition_{uuid4().hex[:12]}",
         name=f"Compose {project_name} entry point",
-        description=_build_composition_description(project_name),
+        description=description,
         status=TaskStatus.TODO,
         priority=Priority.HIGH,
         assigned_to=None,
@@ -245,4 +252,6 @@ def build_composition_task(
         dependencies=[t.id for t in (*impl_tasks, *also_joined)],
         labels=["composition", "marcus_synthesized"],
         source_type="composition_synthesis",
+        acceptance_criteria=also_asked.acceptance_criteria if also_asked else [],
+        completion_criteria=also_asked.completion_criteria if also_asked else None,
     )
