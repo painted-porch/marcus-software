@@ -304,6 +304,11 @@ def _filed(
         "intent_fidelity_score": plan.intent_fidelity_score,
         "coverage_before_fill": plan.coverage_before_fill,
         "coverage_after_fill": plan.coverage_after_fill,
+        "cards": {
+            "written_by_the_model": plan.cards_written,
+            "joined_to_another": plan.cards_joined,
+            "sent_to_the_board": len(plan.specs),
+        },
     }
     told: Dict[str, Any] = {"warnings": warnings} if warnings else {}
     if calls:

@@ -1,6 +1,8 @@
 """Unit tests for how a plan gets on a Marcus board (``on_the_board``)."""
 
+import asyncio
 from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -105,6 +107,22 @@ def test_the_cards_go_with_the_options_they_came_with() -> None:
         "p-1",
         "feature_based",
     )
+
+
+def test_the_reply_says_what_became_of_the_models_cards() -> None:
+    """Nine written and one kept was only in the log (painted-porch/marcus#1211)."""
+    planner = _Planner()
+    plan = asyncio.run(planner.plan("", "", ""))
+    plan.cards_written, plan.cards_joined = 2, ["Implement List"]
+    planner.plan = AsyncMock(return_value=plan)  # type: ignore[method-assign]
+
+    reply = make_project(_Marcus(), planner, "Build it", "Cards", "/work")
+
+    assert reply["planned"]["cards"] == {
+        "written_by_the_model": 2,
+        "joined_to_another": ["Implement List"],
+        "sent_to_the_board": 2,
+    }
 
 
 def test_marcus_hears_which_way_the_cards_were_planned() -> None:

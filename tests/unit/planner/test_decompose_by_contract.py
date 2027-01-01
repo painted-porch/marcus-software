@@ -879,11 +879,9 @@ class TestDecomposerOverFragmentationGuard:
     entry-point file in parallel, merge-conflicted, and BLOCKED the
     whole run.
 
-    The guard enforces the structural invariant the prompt already
-    states. ``decompose_by_contract`` dedupes the LLM's task list by
-    ``contract_file``, keeping the first task per contract. Tasks
-    that violate the rule are dropped with a WARN log so the failure
-    surfaces during diagnostics.
+    So a domain gets one card, whatever the model writes. What the others ask
+    for goes into it, or into the card that joins the parts
+    (``test_nothing_is_dropped.py``).
     """
 
     @pytest.fixture(autouse=True)
@@ -899,9 +897,8 @@ class TestDecomposerOverFragmentationGuard:
     async def test_dedupes_extra_tasks_claiming_same_contract(self):
         """Replays the snake-decomposer-1 failure shape.
 
-        LLM emits 5 tasks for 2 contracts. The first task per contract
-        wins; the 3 duplicates that claim the same contract_file as an
-        earlier task are dropped.
+        LLM emits 5 tasks for 2 contracts. There are 2 cards, and the other
+        3 are a part of one of them.
         """
         parser = _make_parser()
         prd_analysis = _make_prd_analysis()
@@ -976,12 +973,11 @@ class TestDecomposerOverFragmentationGuard:
             len(tasks) == 2
         ), f"Expected 2 tasks (one per contract), got {len(tasks)}: {[t.name for t in tasks]}"
 
-        # First task per contract wins.
         task_names = [t.name for t in tasks]
         assert "Implement Game Engine" in task_names
         assert "Implement Game UI" in task_names
 
-        # The dropped "Integrate"/"Initialize" tasks didn't make it.
+        # The others are no cards of their own.
         for dropped in (
             "Integrate Input Handling with Engine",
             "Initialize Game and Wire Startup",
@@ -1037,12 +1033,11 @@ class TestDecomposerOverFragmentationGuard:
         assert len(tasks) == 2
 
     @pytest.mark.asyncio
-    async def test_drops_task_with_missing_contract_file(self):
-        """A task without ``contract_file`` violates the one-task-per-contract rule.
+    async def test_task_with_missing_contract_file_waits_for_the_domains(self):
+        """A task without ``contract_file`` names no domain.
 
-        The guard only fires when ``len(raw_tasks) > len(contracts)``,
-        so we trigger it by adding an extra contract-less task on top
-        of compliant per-contract tasks.
+        It was dropped with what it asked for. Nobody knows whose files it
+        touches, so it starts when the domains' tasks are finished.
         """
         parser = _make_parser()
         prd_analysis = _make_prd_analysis()
@@ -1068,8 +1063,6 @@ class TestDecomposerOverFragmentationGuard:
                     "requires": "engine",
                     "estimated_minutes": 8,
                 },
-                # Third task triggers the guard. No contract_file →
-                # dropped.
                 {
                     "name": "Cross-cutting Setup",
                     "description": "Some setup work",
@@ -1092,12 +1085,9 @@ class TestDecomposerOverFragmentationGuard:
                 contract_artifacts=contracts,
             )
 
-        task_names = [
-            t.name for t in result.augmented_tasks if t.source_type == "contract_first"
-        ]
-        assert "Cross-cutting Setup" not in task_names
-        # Two compliant tasks survive.
-        assert len(task_names) == 2
+        engine, ui, setup = result.augmented_tasks
+        assert setup.name == "Cross-cutting Setup"
+        assert setup.dependencies == [engine.id, ui.id]
 
     @pytest.mark.asyncio
     async def test_dedupes_across_artifact_types_of_same_domain(self):
@@ -1265,7 +1255,7 @@ class TestDecomposerOverFragmentationGuard:
 
 
 class TestExtractContractDomainSlug:
-    """``_extract_contract_domain_slug`` strips artifact-type suffixes.
+    """``domain_slug`` strips artifact-type suffixes.
 
     The four artifact types defined in ``_DESIGN_ARTIFACT_SPECS``
     must all collapse to the bare domain slug. This is what makes
@@ -1274,59 +1264,53 @@ class TestExtractContractDomainSlug:
     """
 
     def test_interface_contracts_suffix(self) -> None:
-        from marcus_software.planner.advanced_parser import (
-            _extract_contract_domain_slug,
+        from marcus_software.planner.one_card_per_domain import (
+            domain_slug,
         )
 
         assert (
-            _extract_contract_domain_slug(
-                "docs/specifications/game-core-engine-interface-contracts.md"
-            )
+            domain_slug("docs/specifications/game-core-engine-interface-contracts.md")
             == "game-core-engine"
         )
 
     def test_api_contracts_suffix(self) -> None:
-        from marcus_software.planner.advanced_parser import (
-            _extract_contract_domain_slug,
+        from marcus_software.planner.one_card_per_domain import (
+            domain_slug,
         )
 
         assert (
-            _extract_contract_domain_slug("docs/api/game-core-engine-api-contracts.md")
+            domain_slug("docs/api/game-core-engine-api-contracts.md")
             == "game-core-engine"
         )
 
     def test_data_models_suffix(self) -> None:
-        from marcus_software.planner.advanced_parser import (
-            _extract_contract_domain_slug,
+        from marcus_software.planner.one_card_per_domain import (
+            domain_slug,
         )
 
         assert (
-            _extract_contract_domain_slug(
-                "docs/specifications/game-core-engine-data-models.md"
-            )
+            domain_slug("docs/specifications/game-core-engine-data-models.md")
             == "game-core-engine"
         )
 
     def test_architecture_suffix(self) -> None:
-        from marcus_software.planner.advanced_parser import (
-            _extract_contract_domain_slug,
+        from marcus_software.planner.one_card_per_domain import (
+            domain_slug,
         )
 
         assert (
-            _extract_contract_domain_slug(
-                "docs/architecture/game-core-engine-architecture.md"
-            )
+            domain_slug("docs/architecture/game-core-engine-architecture.md")
             == "game-core-engine"
         )
 
     def test_multi_word_domain_slug_preserved(self) -> None:
         """Domain slugs with multiple words (joined by ``-``) survive intact."""
-        from marcus_software.planner.advanced_parser import (
-            _extract_contract_domain_slug,
+        from marcus_software.planner.one_card_per_domain import (
+            domain_slug,
         )
 
         assert (
-            _extract_contract_domain_slug(
+            domain_slug(
                 "docs/specifications/game-presentation-and-feedback-interface-contracts.md"
             )
             == "game-presentation-and-feedback"
@@ -1340,16 +1324,16 @@ class TestExtractContractDomainSlug:
         two with different stems don't (degrades to the pre-domain-
         slug guard rather than silently passing).
         """
-        from marcus_software.planner.advanced_parser import (
-            _extract_contract_domain_slug,
+        from marcus_software.planner.one_card_per_domain import (
+            domain_slug,
         )
 
-        result = _extract_contract_domain_slug("docs/random/widget-mystery-suffix.md")
+        result = domain_slug("docs/random/widget-mystery-suffix.md")
         assert result == "widget-mystery-suffix"
 
     def test_empty_input_returns_empty(self) -> None:
-        from marcus_software.planner.advanced_parser import (
-            _extract_contract_domain_slug,
+        from marcus_software.planner.one_card_per_domain import (
+            domain_slug,
         )
 
-        assert _extract_contract_domain_slug("") == ""
+        assert domain_slug("") == ""

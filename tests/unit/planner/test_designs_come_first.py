@@ -151,6 +151,7 @@ async def _plan(root: Path, cards: List[Task], **more: Any) -> nlp_tools.Plan:
         planner = nlp_tools.NaturalLanguageProjectCreator()
     vars(planner).update(
         _actual_decomposer="feature_based",
+        _contract_first_cards={},
         _project_domain="cli",
         _project_structural_category="tool",
         _project_detected_tech_stack=["python"],

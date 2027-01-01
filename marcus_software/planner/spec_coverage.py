@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from marcus_software.planner.models import Priority, Task, TaskStatus
+from marcus_software.planner.one_card_per_domain import JOINING
 
 logger = logging.getLogger(__name__)
 
@@ -272,13 +273,13 @@ class _Fit:
 def _builders_cards(tasks: List[Task]) -> List[Task]:
     """Return the cards that build a part of the product.
 
-    Not the shared ones, which every card waits for anyway, and not the
-    planner's own designs.
+    Not the shared ones, which every card waits for anyway, not the planner's
+    own designs, and not what joins the parts, which comes last.
     """
     return [
         task
         for task in tasks
-        if task.source_type not in ("pre_fork_synthesis", "bundled_design")
+        if task.source_type not in ("pre_fork_synthesis", "bundled_design", JOINING)
         and "design" not in (task.labels or [])
     ]
 

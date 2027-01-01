@@ -19,6 +19,12 @@ from marcus_software.planner.graph_augmentation import (
 )
 from marcus_software.planner.hybrid_inference_config import HybridInferenceConfig
 from marcus_software.planner.models import Priority, Task, TaskStatus
+from marcus_software.planner.one_card_per_domain import (
+    JOINING,
+    criteria_of,
+    listed,
+    one_card_per_domain,
+)
 from marcus_software.planner.outcome_coverage_augmenter import (
     OutcomeCoverageAugmenter,
 )
@@ -110,78 +116,6 @@ def contracts_as_text(contracts: Mapping[str, Mapping[str, Any]]) -> str:
             )
         sections.append(f"## Domain: {domain}\n\n" + "\n\n".join(documents))
     return "\n\n---\n\n".join(sections)
-
-
-def _extract_contract_domain_slug(contract_file: str) -> str:
-    """Return the domain slug from a contract artifact path.
-
-    The contract-generation pipeline emits four artifact types per
-    domain, all sharing a filename template
-    ``{domain_slug}-{artifact_type}.md`` and one of four artifact
-    suffixes: ``-architecture``, ``-api-contracts``, ``-data-models``,
-    or ``-interface-contracts`` (see ``_DESIGN_ARTIFACT_SPECS`` in
-    ``src/integrations/nlp_tools.py``). The over-fragmentation guard
-    in ``decompose_by_contract`` needs to detect when the LLM
-    produced multiple tasks claiming the SAME domain via different
-    artifact types — naive contract_file-string dedupe misses this
-    because the filenames differ.
-
-    On the ``snake-663-658`` run (2026-05-27) the LLM produced three
-    tasks for two domains by using three different artifact types of
-    those two domains:
-
-      Implement Game Core Engine
-        → ...game-core-engine-interface-contracts.md
-      Implement Game Presentation
-        → ...game-presentation-and-feedback-interface-contracts.md
-      Integrate Engine + Presentation
-        → ...game-core-engine-architecture.md  ← same domain!
-
-    All three contract_files are unique strings, but two of them
-    point at the SAME domain (``game-core-engine``). Dedupe by
-    domain slug to catch this.
-
-    Parameters
-    ----------
-    contract_file : str
-        A contract artifact path, typically
-        ``docs/{artifact_dir}/{domain_slug}-{artifact_type}.md``.
-        May be empty / unset — returns ``""`` then.
-
-    Returns
-    -------
-    str
-        The domain slug (e.g. ``game-core-engine``) — the part of
-        the basename before the artifact-type suffix. Returns the
-        whole stem if no recognized artifact suffix matches.
-    """
-    import os
-
-    if not contract_file:
-        return ""
-    # Strip directory + extension.
-    base = os.path.basename(contract_file.strip())
-    if base.endswith(".md"):
-        base = base[:-3]
-    elif "." in base:
-        base = base.rsplit(".", 1)[0]
-    # Strip the artifact-type suffix. Order matters: longer
-    # suffixes first so ``-interface-contracts`` matches before
-    # ``-contracts`` (defensive — current spec has no bare
-    # ``-contracts`` but future drift is cheap to guard against).
-    artifact_suffixes = (
-        "-interface-contracts",
-        "-api-contracts",
-        "-data-models",
-        "-architecture",
-    )
-    for suffix in artifact_suffixes:
-        if base.endswith(suffix):
-            return base[: -len(suffix)]
-    # Unknown shape — return the bare stem so dedupe still works
-    # on identical paths, just without the artifact-type
-    # cross-matching.
-    return base
 
 
 def _extract_declared_files(
@@ -830,7 +764,10 @@ class AdvancedPRDParser:
             outcome-coverage augmenter ran.  ``telemetry`` is
             namespaced by augmenter name (e.g.
             ``{"outcome_coverage": {"intent_fidelity_score": ...}}``)
-            when an augmenter ran, empty otherwise.  The caller is responsible
+            when an augmenter ran. Its ``cards`` say how many the model
+            wrote (``written``) and which are a part of another (``joined``). A task
+            with the source type ``JOINING`` is not a card: what it asks for
+            belongs to the one that joins the parts. The caller is responsible
             for assigning kanban-backed IDs and creating cards.
 
         Raises
@@ -1032,86 +969,26 @@ class AdvancedPRDParser:
         if not raw_tasks:
             raise RuntimeError("Contract decomposition LLM response contained no tasks")
 
-        # Decomposer over-fragmentation guard (#658 follow-up).
-        #
-        # The prompt instructs the LLM: "Produce exactly one task per
-        # contract boundary listed above." The LLM has circumvented
-        # this in two observed shapes:
-        #
-        # 1. ``snake-decomposer-1`` (2026-05-26) — LLM produced 5
-        #    tasks for 2 contracts where 3 tasks all pointed at the
-        #    same ``contract_file`` string. Dedupe by raw
-        #    ``contract_file`` caught this.
-        #
-        # 2. ``snake-663-658`` (2026-05-27) — LLM produced 3 tasks
-        #    for 2 contracts where the three contract_files were
-        #    DIFFERENT strings but two of them named the same DOMAIN
-        #    via different artifact types of that domain
-        #    (``...game-core-engine-interface-contracts.md`` and
-        #    ``...game-core-engine-architecture.md``). Dedupe by
-        #    raw string missed this because the filenames differ;
-        #    the third task ran in parallel, wrote to a sibling
-        #    agent's file, and merge-conflicted.
-        #
-        # The fix dedupes by DOMAIN SLUG (extracted via
-        # ``_extract_contract_domain_slug``), which collapses all
-        # artifact-type variants of the same domain into one key.
-        # The LLM stays in charge of description, product_intent,
-        # acceptance criteria — everything that genuinely benefits
-        # from LLM creativity. It just doesn't get to invent extra
-        # task slots, regardless of which artifact type it names.
-        #
-        # Tasks lacking ``contract_file`` are treated as a violation
-        # of the prompt's "Each task owns exactly one contract
-        # boundary" rule and dropped.
-        contract_count = len(usable_contracts)
-        if len(raw_tasks) > contract_count:
-            seen_domain_slugs: set[str] = set()
-            deduped: List[Dict[str, Any]] = []
-            for raw in raw_tasks:
-                cf = (
-                    str(raw.get("contract_file") or "").strip()
-                    if isinstance(raw, dict)
-                    else ""
+        # A domain gets one card: two would write the same files side by side
+        # (the runs snake-decomposer-1 and snake-663-658). What the model wrote
+        # beyond that becomes a part of a card and is not lost (#1211).
+        for idx, raw in enumerate(raw_tasks, start=1):
+            if not isinstance(raw, dict):
+                raise RuntimeError(
+                    f"Contract decomposition task {idx} is not a "
+                    f"dict: {type(raw).__name__}"
                 )
-                if not cf:
-                    logger.warning(
-                        "[decompose_by_contract] dropping LLM task with "
-                        "no contract_file: name=%r — violates 'one "
-                        "task per contract' rule",
-                        raw.get("name") if isinstance(raw, dict) else None,
-                    )
-                    continue
-                domain_slug = _extract_contract_domain_slug(cf)
-                if not domain_slug:
-                    # Defensive: a contract_file we can't parse a
-                    # domain from. Fall back to raw string so
-                    # behavior degrades to the pre-domain-slug
-                    # guard rather than silently passing.
-                    domain_slug = cf
-                if domain_slug in seen_domain_slugs:
-                    logger.warning(
-                        "[decompose_by_contract] dropping duplicate task "
-                        "'%s' — domain '%s' (contract_file %s) already "
-                        "claimed by earlier task (prompt requires "
-                        "exactly one task per contract boundary)",
-                        raw.get("name"),
-                        domain_slug,
-                        cf,
-                    )
-                    continue
-                seen_domain_slugs.add(domain_slug)
-                deduped.append(raw)
-
-            logger.info(
-                "[decompose_by_contract] over-fragmentation guard fired: "
-                "LLM produced %d tasks for %d contracts → kept %d unique "
-                "tasks after dedupe by domain slug",
-                len(raw_tasks),
-                contract_count,
-                len(deduped),
+        placed = one_card_per_domain(raw_tasks, usable_contracts)
+        written = len(raw_tasks)
+        raw_tasks = placed.domains + placed.apart
+        if placed.joining:
+            raw_tasks.append(
+                {
+                    "name": "Join the parts",
+                    "description": listed(placed.joining),
+                    "acceptance_criteria": criteria_of(placed.joining),
+                }
             )
-            raw_tasks = deduped
 
         # Build Task objects. IDs are synthetic — caller replaces with
         # kanban UUIDs when creating cards.
@@ -1130,12 +1007,6 @@ class AdvancedPRDParser:
             # default, and raise RuntimeError on unrecoverable shape
             # drift so the caller's fallback path triggers cleanly.
             # Codex caught this on PR #327 review.
-            if not isinstance(raw, dict):
-                raise RuntimeError(
-                    f"Contract decomposition task {idx} is not a "
-                    f"dict: {type(raw).__name__}"
-                )
-
             raw_minutes = raw.get("estimated_minutes")
             try:
                 estimated_minutes = (
@@ -1250,6 +1121,20 @@ class AdvancedPRDParser:
             )
             tasks.append(task)
 
+        parts = tasks[: len(placed.domains)]
+        for task in tasks[len(parts) : len(parts) + len(placed.apart)]:
+            # It names no domain, so nobody knows whose files it touches.
+            task.dependencies = [part.id for part in parts]
+            task.uses = [part.id for part in parts]
+            task.description += (
+                "\n\nThe cards of the design's domains are finished when you "
+                "start. Import and call their code; do not write it again."
+            )
+        if placed.joining:
+            # The caller gives what it asks for to the card that joins the
+            # parts. Until then the checks below see that it is planned.
+            tasks[-1].source_type = JOINING
+
         logger.info(
             f"[decompose_by_contract] Produced {len(tasks)} "
             f"contract-owned tasks from {len(usable_contracts)} domains"
@@ -1282,12 +1167,14 @@ class AdvancedPRDParser:
         # Behind MARCUS_OUTCOME_COVERAGE; both augmenters no-op with
         # empty telemetry on flag off / no outcomes / LLM error.
         chain_input_tasks = list(pre_existing_tasks or []) + tasks
-        return await run_augmenter_chain(
+        result = await run_augmenter_chain(
             self._build_augmenter_chain(complexity_mode=constraints.complexity_mode),
             prd_analysis=prd_analysis,
             tasks=chain_input_tasks,
             contract_artifacts=contract_artifacts,
         )
+        result.telemetry["cards"] = {"written": written, "joined": placed.joined}
+        return result
 
     def _build_contract_decomposition_prompt(
         self,
