@@ -11,7 +11,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Sequence, Set
+from typing import Any, Dict, List, Mapping, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +23,10 @@ JOINING = "joining"
 
 #: Kinds of document a domain has. Its files are ``<domain>-<kind>.md``.
 _KINDS = ("-interface-contracts", "-api-contracts", "-data-models", "-architecture")
+
+#: What a card says besides its criteria. Two that differ here are two pieces of
+#: work, however alike the rest is.
+_SAYS = ("name", "description", "responsibility", "product_intent")
 
 _JOINS = re.compile(
     r"\b(integrat\w+|wir(e|es|ing)|connect\w*|compos\w+|assembl\w+|join\w*)\b", re.I
@@ -157,12 +161,16 @@ def listed(cards: Sequence[Written]) -> str:
     Returns
     -------
     str
-        A line for each: its name and its description.
+        For each its name, its description and what it is responsible for.
     """
-    return "\n".join(
-        f"{n}. {_text(card, 'name')}: {_text(card, 'description')}"
-        for n, card in enumerate(cards, 1)
-    )
+    lines = []
+    for n, card in enumerate(cards, 1):
+        owns = _text(card, "responsibility")
+        lines.append(
+            f"{n}. {_text(card, 'name')}: {_text(card, 'description')}"
+            + (f" ({owns})" if owns else "")
+        )
+    return "\n".join(lines)
 
 
 def criteria_of(cards: Sequence[Written]) -> List[str]:
@@ -192,13 +200,13 @@ def criteria_of(cards: Sequence[Written]) -> List[str]:
 def _whole(cards: List[Written], domain: str) -> Written:
     """Return one card that asks for all that ``cards`` of a domain ask for."""
     parts: List[Written] = []
+    told: Set[Tuple[str, ...]] = set()
     for card in cards:
-        new = set(map(_plain, criteria_of([card]))) - set(
-            map(_plain, criteria_of(parts))
-        )
-        told = {_plain(_text(part, "description")) for part in parts}
-        if new or _plain(_text(card, "description")) not in told:
+        says = tuple(_plain(_text(card, key)) for key in _SAYS)
+        known = set(map(_plain, criteria_of(parts)))
+        if says not in told or not known.issuperset(map(_plain, criteria_of([card]))):
             parts.append(card)
+            told.add(says)
     if len(parts) < 2:
         return cards[0]
     names = [_VERB.sub("", _text(part, "name")) for part in parts]

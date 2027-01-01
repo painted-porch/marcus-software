@@ -57,6 +57,25 @@ def test_what_differs_by_one_sign_is_asked_twice() -> None:
     assert "in 4 parts" in card["description"]
 
 
+@pytest.mark.parametrize("field", ["name", "responsibility", "product_intent"])
+def test_cards_that_differ_in_one_field_are_two_parts(field: str) -> None:
+    """Two can say "people manage their account", for creating and deleting."""
+    card = _card("Accounts", "a", responsibility="API", product_intent="Order")
+    cards = [{**card, field: "create"}, {**card, field: "delete"}]
+    (whole,) = one_card_per_domain(cards, _contracts("a")).domains
+
+    assert "in 2 parts" in whole["description"]
+    assert "create" in str(whole) and "delete" in str(whole)
+
+
+def test_what_a_part_is_responsible_for_is_said_with_it() -> None:
+    """For the card that joins the parts nothing else would say it."""
+    cards = [_card("A", "a"), _card("B", "a", responsibility="owns AccountAPI.delete")]
+    (whole,) = one_card_per_domain(cards, _contracts("a")).domains
+
+    assert "2. B: B (owns AccountAPI.delete)" in whole["description"]
+
+
 def test_one_domain_takes_the_card_that_names_none() -> None:
     """There is no other place for it, and nobody else to wait for."""
     given = one_card_per_domain([_card("One", "a"), _card("Two")], _contracts("a"))
