@@ -178,6 +178,7 @@ async def test_what_joins_two_domains_is_asked_of_the_card_that_joins_them(
     (joins,) = [card for name, card in cards.items() if name.startswith("Compose")]
 
     assert "Integrate Engine and Presentation: What" in joins["description"]
+    assert "Why: People need " in joins["description"]
     assert "the screen follows the engine" in joins["acceptance_criteria"]
     assert "Integrate" not in cards["Implement Engine"]["description"]
     assert "Integrate Engine and Presentation" not in cards

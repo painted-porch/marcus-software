@@ -68,12 +68,13 @@ def test_cards_that_differ_in_one_field_are_two_parts(field: str) -> None:
     assert "create" in str(whole) and "delete" in str(whole)
 
 
-def test_what_a_part_is_responsible_for_is_said_with_it() -> None:
+def test_a_part_is_listed_with_all_it_says() -> None:
     """For the card that joins the parts nothing else would say it."""
-    cards = [_card("A", "a"), _card("B", "a", responsibility="owns AccountAPI.delete")]
+    more = {"responsibility": "owns AccountAPI.delete", "product_intent": "Leave"}
+    cards = [_card("A", "a"), _card("B", "a", **more)]
     (whole,) = one_card_per_domain(cards, _contracts("a")).domains
 
-    assert "2. B: B (owns AccountAPI.delete)" in whole["description"]
+    assert "2. B: B (owns AccountAPI.delete) Why: Leave" in whole["description"]
 
 
 def test_one_domain_takes_the_card_that_names_none() -> None:

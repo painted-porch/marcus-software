@@ -161,14 +161,15 @@ def listed(cards: Sequence[Written]) -> str:
     Returns
     -------
     str
-        For each its name, its description and what it is responsible for.
+        For each all it says (``_SAYS``). Its criteria are not in it.
     """
     lines = []
     for n, card in enumerate(cards, 1):
-        owns = _text(card, "responsibility")
+        name, description, owns, why = (_text(card, key) for key in _SAYS)
         lines.append(
-            f"{n}. {_text(card, 'name')}: {_text(card, 'description')}"
+            f"{n}. {name}: {description}"
             + (f" ({owns})" if owns else "")
+            + (f" Why: {why}" if why else "")
         )
     return "\n".join(lines)
 
