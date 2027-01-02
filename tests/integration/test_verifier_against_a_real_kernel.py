@@ -115,6 +115,12 @@ def _seed(url: str, name: str, repo: Path, command: str, **inputs: Any) -> str:
 
 
 def _agent(url: str, agent_id: str, project: str, role: str = "worker") -> Any:
+    """An agent with an id of its own in each test.
+
+    The tests share a server and leave projects unfinished, and an id is one
+    agent's on the whole server: from contract 5.3.0 the kernel refuses one
+    that is at work in another project (painted-porch/marcus#1227).
+    """
     skills = list(SKILLS) if role == ROLE else ["worker"]
     return open_agent(url, agent_id, project, role=role, skills=skills, sleep=_no_wait)
 
@@ -140,11 +146,11 @@ def test_the_verifier_passes_the_builders_work(
     """Builder closes X; it is refused Y; the verifier closes Y passed."""
     repo, baseline = _make_repo(tmp_path)
     project = _seed(running_kernel.url, "pass", repo, CHECK)
-    builder = _agent(running_kernel.url, "builder", project)
+    builder = _agent(running_kernel.url, "pass-builder", project)
     claimed, closed, head = _build(builder, repo)
     builder_again = builder.pull(max_asks=1)
 
-    verifier_agent = _agent(running_kernel.url, "verifier", project, role=ROLE)
+    verifier_agent = _agent(running_kernel.url, "pass-verifier", project, role=ROLE)
     outcome = Verifier(verifier_agent, repo).verify_one(max_asks=1)
 
     evidence: Dict[str, Any] = outcome.to_json()["detail"] or {}
@@ -177,14 +183,14 @@ def test_the_verifier_sends_failing_work_back(
         repo,
         "python -c 'raise SystemExit(5)'",
     )
-    builder = _agent(running_kernel.url, "builder", project)
+    builder = _agent(running_kernel.url, "fail-builder", project)
     _build(builder, repo)
-    verifier_agent = _agent(running_kernel.url, "verifier", project, role=ROLE)
+    verifier_agent = _agent(running_kernel.url, "fail-verifier", project, role=ROLE)
     # The verify card names its implement card, as setup writes it, so the
     # redo can name X on a kernel that sends no baseline.
     outcome = Verifier(verifier_agent, repo).verify_one(max_asks=1)
     rebuilt = builder.pull(max_asks=1)
-    shipper = _agent(running_kernel.url, "shipper", project)
+    shipper = _agent(running_kernel.url, "fail-shipper", project)
 
     assert (
         outcome.status,
